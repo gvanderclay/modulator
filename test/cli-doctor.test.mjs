@@ -185,6 +185,22 @@ test('Pi: a moved checkout fails, a package to download does not, and two source
   assert.equal(box.doctor().failures.length, 1);
 });
 
+test('Pi: recognizes an installed GitHub fork of @pathguided/modulator and ignores unrelated repos', posix, (t) => {
+  const box = sandbox(t, ['pi']);
+  const agent = join(box.home, 'agent');
+  box.write('agent/git/github.com/octocat/modulator/package.json', { name: '@pathguided/modulator' });
+  box.write('agent/git/github.com/octocat/unrelated/package.json', { name: 'unrelated-pkg' });
+  box.write('agent/settings.json', { packages: ['git:github.com/octocat/unrelated'] });
+  const unrelatedReport = box.doctor({ PI_CODING_AGENT_DIR: agent });
+  assert.deepEqual(unrelatedReport.failures, []);
+  assert.ok(unrelatedReport.checks.some(({ message }) => message.includes('Pi: found, and Modulator is not set up')));
+
+  box.write('agent/settings.json', { packages: ['git:github.com/octocat/modulator'] });
+  const forkReport = box.doctor({ PI_CODING_AGENT_DIR: agent });
+  assert.deepEqual(forkReport.failures, []);
+  assert.ok(forkReport.checks.some(({ status, message }) => status === 'ok' && message.includes('Pi:')));
+});
+
 test('Antigravity CLI: a moved checkout fails unless the plugin is off', posix, (t) => {
   const box = sandbox(t, ['agy']);
   const hooks = box.write('.gemini/config/plugins/modulator/hooks.json', { modulator: { Stop: [{ command: `node '${GONE}/src/adapters/agy/hook.mjs'` }] } });

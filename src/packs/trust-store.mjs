@@ -5,11 +5,11 @@
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import nodePath, { join, resolve } from 'node:path';
+import nodePath, { basename, dirname, join, resolve } from 'node:path';
 import {
-  assertOutsideRepo, canonicalizeRepoPath, checkStoreFile, withStoreLock, writeFileAtomic,
+  assertOutsideRepo, canonicalizeRepoPath, checkStoreFile, isPathInsideDir, withStoreLock, writeFileAtomic,
 } from './local-files.mjs';
 export { canonicalizeRepoPath } from './local-files.mjs';
 import {
@@ -145,6 +145,52 @@ export function assertPackNoPrivilegeExpansion(pack) {
 
 function makeBindingKey(canonicalRepo, packId) {
   return `${canonicalRepo}\0${packId}`;
+}
+
+const MAX_GIT_POINTER_BYTES = 4096;
+
+function readSmallFile(filePath) {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st || !st.isFile() || st.size > MAX_GIT_POINTER_BYTES) return null;
+  return readFileSync(filePath, 'utf8').trim();
+}
+
+/**
+ * If `canonicalRepo` is a Git linked worktree, return the canonical path of its
+ * main repository checkout after verifying the bidirectional worktree link
+ * (`<worktree>/.git` -> `<gitdir>` and `<gitdir>/gitdir` -> `<worktree>/.git`).
+ * Returns null for main checkouts, submodules, bare repos, or unverified links.
+ */
+export function resolveMainWorktreeCheckout(canonicalRepo) {
+  try {
+    const dotGitPath = join(canonicalRepo, '.git');
+    const dotGitText = readSmallFile(dotGitPath);
+    if (!dotGitText) return null;
+    const match = /^gitdir:\s*(.+)$/i.exec(dotGitText);
+    if (!match) return null;
+
+    const gitDir = canonicalizeRepoPath(resolve(canonicalRepo, match[1].trim()));
+    if (!lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) return null;
+
+    // Require Git's back-pointer inside the main repo's worktree metadata so an
+    // untrusted repo cannot spoof a `.git` file pointing at an approved checkout.
+    const backPointerRaw = readSmallFile(join(gitDir, 'gitdir'));
+    if (!backPointerRaw) return null;
+    const backPointer = canonicalizeRepoPath(resolve(gitDir, backPointerRaw));
+    if (backPointer !== canonicalizeRepoPath(dotGitPath)) return null;
+
+    const commonDirRaw = readSmallFile(join(gitDir, 'commondir'));
+    if (!commonDirRaw) return null;
+    const commonDir = canonicalizeRepoPath(resolve(gitDir, commonDirRaw));
+    if (basename(commonDir) !== '.git' || !existsSync(join(commonDir, 'HEAD'))) return null;
+
+    const mainCheckout = canonicalizeRepoPath(dirname(commonDir));
+    if (mainCheckout === canonicalRepo) return null;
+    if (!lstatSync(mainCheckout, { throwIfNoEntry: false })?.isDirectory()) return null;
+    return mainCheckout;
+  } catch {
+    return null;
+  }
 }
 
 function boundedId(prefix, ...parts) {
@@ -595,16 +641,46 @@ export function createTrustStore(options = {}) {
         };
       }
 
+      // Linked Git worktrees inherit exact-digest approval from their verified
+      // main repository checkout unless the worktree itself has a revocation.
+      let inheritedExisting = null;
+      if (existing?.status !== 'revoked') {
+        const mainRepo = resolveMainWorktreeCheckout(canonicalRepo);
+        if (mainRepo && !isPathInsideDir(storePath, mainRepo)) {
+          const mainEntry = data.approvals[makeBindingKey(mainRepo, resolvedId)];
+          if (mainEntry?.status === 'approved' && mainEntry.repo_path === mainRepo &&
+              mainEntry.pack_id === resolvedId && mainEntry.digest === resolvedDigest) {
+            return {
+              approved: true,
+              status: 'approved',
+              repo_path: canonicalRepo,
+              inherited_from: mainRepo,
+              pack_id: resolvedId,
+              digest: resolvedDigest,
+              previous_digest: null,
+              approval: structuredClone(mainEntry),
+              warning: null,
+              audit_entry: null,
+              audit_record: null,
+            };
+          }
+          if (!existing && mainEntry) {
+            inheritedExisting = mainEntry;
+          }
+        }
+      }
+
+      const effectiveExisting = existing ?? inheritedExisting;
       let status = 'unapproved';
       let reason;
       const modeLabel = interactive ? 'interactive approval required' : 'non-interactive run fails closed';
 
-      if (existing && existing.status === 'revoked') {
+      if (effectiveExisting && effectiveExisting.status === 'revoked') {
         status = 'revoked';
-        reason = `Repository pack "${resolvedId}" (${resolvedDigest}) was revoked for ${canonicalRepo}; skipping (${modeLabel}).`;
-      } else if (existing && existing.digest !== resolvedDigest) {
+        reason = `Repository pack "${resolvedId}" (${resolvedDigest}) was revoked for ${effectiveExisting.repo_path}; skipping (${modeLabel}).`;
+      } else if (effectiveExisting && effectiveExisting.digest !== resolvedDigest) {
         status = 'digest_changed';
-        reason = `Repository pack "${resolvedId}" changed digest from ${existing.digest} to ${resolvedDigest} in ${canonicalRepo}; renewal required, skipping (${modeLabel}).`;
+        reason = `Repository pack "${resolvedId}" changed digest from ${effectiveExisting.digest} to ${resolvedDigest} in ${canonicalRepo}; renewal required, skipping (${modeLabel}).`;
       } else {
         reason = `Repository pack "${resolvedId}" (${resolvedDigest}) is not approved for ${canonicalRepo}; skipping (${modeLabel}).`;
       }
@@ -615,7 +691,7 @@ export function createTrustStore(options = {}) {
         repo_path: canonicalRepo,
         pack_id: resolvedId,
         digest: resolvedDigest,
-        previous_digest: existing?.digest ?? null,
+        previous_digest: effectiveExisting?.digest ?? null,
         reason,
         warning: {
           code: CONTRACT_ERROR_CODES.UNAPPROVED_PACK,
@@ -623,7 +699,7 @@ export function createTrustStore(options = {}) {
           repo_path: canonicalRepo,
           pack_id: resolvedId,
           digest: resolvedDigest,
-          previous_digest: existing?.digest ?? null,
+          previous_digest: effectiveExisting?.digest ?? null,
           source_path: sourcePath,
           message: reason,
         },
@@ -632,7 +708,7 @@ export function createTrustStore(options = {}) {
           repoPath: canonicalRepo,
           packId: resolvedId,
           digest: resolvedDigest,
-          previousDigest: existing?.digest ?? null,
+          previousDigest: effectiveExisting?.digest ?? null,
           sourcePath,
           reason,
           interactive,

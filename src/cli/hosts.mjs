@@ -100,8 +100,14 @@ function isModulatorPath(path) {
 export function modulatorSource(spec, at, { barePaths = false } = {}) {
   if (typeof spec !== 'string') return null;
   if (/^(?:npm:)?@pathguided\/modulator(?:@[^/]*)?$/.test(spec)) return { kind: 'npm', key: PACKAGE };
-  const git = /(?:github\.com[:/]|^github:)(pathguided\/modulator)(?:\.git)?(?:[@#].*)?$/i.exec(spec);
-  if (git) return { kind: 'git', key: 'git', repository: git[1] };
+  const git = /(?:github\.com[:/]|^github:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?(?:[@#].*)?$/i.exec(spec);
+  if (git) {
+    const repository = git[1];
+    if (repository.toLowerCase() === 'pathguided/modulator') return { kind: 'git', key: 'git', repository };
+    if (at?.base && readJson(join(at.base, 'git', 'github.com', repository, 'package.json'))?.name === PACKAGE) {
+      return { kind: 'git', key: 'git', repository };
+    }
+  }
   const isPath = /^(?:\.|\/|~|file:|[A-Za-z]:\\)/.test(spec) || (barePaths && !/^[a-z]{2,}:/i.test(spec));
   const path = isPath ? toPath(spec, at) : null;
   return path && isModulatorPath(path) ? { kind: 'path', key: path, path } : null;
