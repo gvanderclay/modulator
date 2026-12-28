@@ -2191,6 +2191,43 @@ const addRoute = () => piAi.fauxAssistantMessage([piAi.fauxToolCall('edit', {
   path: 'src/routes.mjs', edits: [{ oldText: "'/health',", newText: "'/health',\n  '/metrics'," }],
 })], { stopReason: 'toolUse' });
 
+test('Pi review shell checks the changed behavior in its copy and refuses a suite before launch', async t => {
+  const ws = makeTempGitRepo({
+    '.gitignore': 'node_modules\n.env\n',
+    'affected.mjs': `import { routes } from './src/routes.mjs';
+      import { readFileSync, existsSync } from 'node:fs';
+      import assert from 'node:assert/strict';
+      assert(routes.includes('/metrics'));
+      assert(!process.env.FIXTURE_API_KEY && !existsSync('.env'));
+      assert.equal(readFileSync('node_modules/fixture', 'utf8'), 'ready');
+      console.log('verified public route');`,
+  });
+  t.after(ws.cleanup);
+  mkdirSync(join(ws.dir, 'node_modules'));
+  writeFileSync(join(ws.dir, 'node_modules/fixture'), 'ready');
+  writeFileSync(join(ws.dir, '.env'), 'private');
+  const commands = ['git diff HEAD', 'touch suite-started && node --test', 'node --test affected.mjs'];
+  const results = [];
+  const reviewers = scriptReviewers({ reviews: [(ctx, request) => {
+    if (!request.first) results.push(messageText(ctx.messages.findLast(m => m.role === 'toolResult')));
+    if (commands.length) return toolCall('bash', { command: commands.shift() });
+    assert.equal(existsSync(join(request.cwd, 'suite-started')), false);
+    return toolCall('modulator_complete_review', { verdict: 'pass', findings: [] });
+  }] });
+  const run = await runV2PiSession({
+    workspace: ws, reviewers, env: { MODULATOR_ROLE: 'build', FIXTURE_API_KEY: 'masked' },
+    otherModelIds: ['meta/muse-ember-1.1'],
+    flags: { 'modulator-review-shell': true, 'modulator-review-model': 'openrouter/meta/muse-ember-1.1' },
+    prompts: ['Add a /metrics route'], responses: [addRoute, complete()],
+  });
+  assert.match(reviewers.reviews()[0].prompt, /permitted non-default option/);
+  assert.match(results[0], /metrics/);
+  assert.match(results[1], /full suite/);
+  assert.match(results[2], /verified public route/);
+  assert.equal(run.toolResults.at(-1).details.reviewResult?.verdict, 'pass');
+  assert.equal(run.gitStatus, ' M src/routes.mjs\n');
+});
+
 // node --test --test-name-pattern='v2 build can read' test/v2-e2e.test.mjs
 test('v2 build can read the whole spec that is attached now, and no longer once it is replaced or cleared', async t => {
   const ws = makeTempGitRepo();
@@ -3015,12 +3052,16 @@ test('v2 evidence-linked certification rejects unverified matrix edge cases and 
       planned_test_file: 'test/store.test.mjs',
     }],
   });
+  const check = 'node --test test/store.test.mjs';
+  const shell = command => () => piAi.fauxAssistantMessage(
+    [piAi.fauxToolCall('bash', { command })], { stopReason: 'toolUse' });
+  const append = name => `echo "test('${name}', () => {})" >> test/store.test.mjs`;
   const certPayload = (testName) => JSON.stringify({
     verified_requirements: [{
       req_id: 'REQ-1',
       status: 'verified',
       last_run_passed: true,
-      last_run_command: 'node --test test/store.test.mjs',
+      last_run_command: check,
       verified_cases: [{ case: 'caller mutates input slice', test_file: 'test/store.test.mjs', test_name: testName }],
     }],
     self_review: { baseline_tests_intact: true, no_untested_clauses: true, boundary_and_fault_paths_checked: true },
@@ -3036,8 +3077,7 @@ test('v2 evidence-linked certification rejects unverified matrix edge cases and 
       // 1) Before any test command ran -> rejected (unexecuted command + missing test_name).
       submit('certification', certPayload('defensively clones caller slice')),
       // Run existing test suite (only has 'basic save').
-      () => piAi.fauxAssistantMessage([piAi.fauxToolCall('bash', { command: 'node --test test/store.test.mjs' })],
-        { stopReason: 'toolUse' }),
+      shell(check),
       // 2) Command ran, but test_name does not exist in test/store.test.mjs -> rejected.
       submit('certification', certPayload('defensively clones caller slice')),
       // Add the real targeted test, but try certifying before re-running tests.
@@ -3048,15 +3088,24 @@ test('v2 evidence-linked certification rejects unverified matrix edge cases and 
       // 3) Test exists on disk now, but no passing test ran after the edit -> rejected.
       submit('certification', certPayload('defensively clones caller slice')),
       // Re-run tests so the new test actually passes.
-      () => piAi.fauxAssistantMessage([piAi.fauxToolCall('bash', { command: 'node --test test/store.test.mjs' })],
-        { stopReason: 'toolUse' }),
+      shell(check),
       // 4) Real test file + real test name + passing post-edit test run -> accepted!
       submit('certification', certPayload('defensively clones caller slice')),
+      shell(append('mutates original array')),
+      submit('certification', certPayload('mutates original array')),
+      shell(`${check} && ${append('mutates saved array')}`),
+      submit('certification', certPayload('mutates saved array')),
+      shell(`${append('clears original array')} && ${check}`),
+      submit('certification', certPayload('clears original array')),
+      shell(`${append('clears saved array')} && false`),
+      submit('certification', certPayload('clears saved array')),
       () => piAi.fauxAssistantMessage('Done.'),
     ],
   });
 
-  const [matRes, beforeRun, , missingTest, , staleAfterEdit, , accepted] = run.toolResults;
+  const [matRes, beforeRun, , missingTest, , staleAfterEdit, , accepted,
+    appendOnly, staleAfterAppend, checkThenEdit, staleInChain, editThenCheck, freshInChain,
+    editThenFail, staleAfterFailure] = run.toolResults;
   assert.equal(matRes.isError, false);
   assert.equal(beforeRun.isError, true);
   assert.match(beforeRun.firstText, /does not match any passing command executed in this session/);
@@ -3065,6 +3114,15 @@ test('v2 evidence-linked certification rejects unverified matrix edge cases and 
   assert.equal(staleAfterEdit.isError, true);
   assert.match(staleAfterEdit.firstText, /after the last file edit/);
   assert.equal(accepted.isError, false, accepted.firstText);
+  for (const result of [appendOnly, checkThenEdit, editThenCheck, freshInChain]) {
+    assert.equal(result.isError, false, result.firstText);
+  }
+  assert.equal(editThenFail.isError, true);
+  for (const stale of [staleAfterAppend, staleInChain, staleAfterFailure]) {
+    assert.equal(stale.isError, true, stale.firstText);
+    assert.match(stale.firstText, /after the last file edit/);
+    assert.doesNotMatch(stale.firstText, /does not match any passing command|was not found/);
+  }
 });
 
 test('v2 E2E: live v2 events.jsonl persisted outside checkout and round-tripped through runSilentTrial with zero unknown', async (t) => {
@@ -3810,6 +3868,26 @@ test('per-workload reasoning lifts DeepSeek review from off to low and shifts re
 });
 
 // node --test --test-name-pattern='Pi workload' test/v2-e2e.test.mjs
+test('Pi workload selects review effort independently of the active build model', async t => {
+  for (const [provider, modelId, override, expected] of [
+    ['deepseek', 'deepseek-flash', 'deepseek/flash', 'low'],
+    ['deepseek', 'deepseek-flash', null, 'low'],
+    ['deepseek', 'deepseek-flash', 'deepseek/deepseek-flash:high', 'high'],
+    ['openrouter', 'meta/muse-ember-1.1', 'openrouter/tencent/hy4.1-flash', 'low'],
+  ]) {
+    const workspace = makeTempGitRepo();
+    t.after(workspace.cleanup);
+    const reviewers = scriptReviewers();
+    const { session } = await runV2PiSession({
+      workspace, reviewers, provider, modelId, otherModelIds: provider === 'openrouter' ? ['tencent/hy4.1-flash'] : [],
+      thinkingLevel: 'high', prompts: ['Add a /metrics route'], responses: [addRoute, complete()],
+      env: { MODULATOR_ROLE: 'build' }, config: override ? { review_model: override } : {},
+    });
+    assert.deepEqual(reviewers.reviews().map(r => r.thinking), [expected]);
+    assert.equal(session.thinkingLevel, 'high');
+  }
+});
+
 test('Pi family levels leave explicit reviewer levels intact in the parent and child', async t => {
   const workspace = makeTempGitRepo();
   t.after(workspace.cleanup);
@@ -3839,6 +3917,36 @@ test('Pi workload review respects a direct model suffix', async t => {
     workspace, thinkingLevel: 'off', env: { MODULATOR_ROLE: 'review' },
   });
   assert.equal(direct.session.thinkingLevel, 'off');
+});
+
+// node --test --test-name-pattern='Pi workload standalone review' test/v2-e2e.test.mjs
+test('Pi workload standalone review preserves an explicit level on a model pattern', async t => {
+  const workspace = makeTempGitRepo();
+  t.after(workspace.cleanup);
+  const argv = process.argv;
+  t.after(() => { process.argv = argv; });
+  process.argv = [...argv, '--provider', 'deepseek', '--model', 'flash:high'];
+  const { session } = await runV2PiSession({
+    workspace, provider: 'deepseek', modelId: 'deepseek-flash', thinkingLevel: 'high',
+    env: { MODULATOR_ROLE: 'review' },
+  });
+  assert.equal(session.thinkingLevel, 'high');
+});
+
+test('Pi workload standalone review keeps --thinking while a later build applies its own floor', async t => {
+  const workspace = makeTempGitRepo();
+  t.after(workspace.cleanup);
+  const argv = process.argv;
+  t.after(() => { process.argv = argv; });
+  process.argv = [...argv, '--thinking', 'off'];
+  const levels = [];
+  const observe = session => { levels.push(session.thinkingLevel); };
+  await runV2PiSession({
+    workspace, provider: 'openrouter-tencent', modelId: 'tencent/hy4.1-flash', thinkingLevel: 'off',
+    env: { MODULATOR_ROLE: 'review' },
+    prompts: [observe, '/modulator build', observe],
+  });
+  assert.deepEqual(levels, ['off', 'high']);
 });
 
 test('Pi workload levels follow interactive roles and return to the original level outside active mode', async t => {

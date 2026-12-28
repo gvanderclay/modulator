@@ -38,6 +38,7 @@ import {
 	isPathOutsideCheckout,
 	sha256Prefixed,
 } from "../src/adapters/pi/index.mjs";
+import { hasReviewThinkingSuffix } from "../src/adapters/pi/in-process-session.mjs";
 import { effectiveReviewVerdict } from "../src/adapters/pi/isolated-review.mjs";
 import {
 	createPiEventStore,
@@ -55,7 +56,7 @@ import {
 } from "../src/adapters/pi/spawn-review.mjs";
 import { piStudyOptions, studyCandidatePack } from "../src/adapters/pi/study.mjs";
 import { requirePiVersion } from "../src/adapters/pi/pi-version.mjs";
-import { findWitnesses, replayWitnesses, searchInSession } from "../src/adapters/pi/witness.mjs";
+import { createReviewShell, findWitnesses, replayWitnesses, searchInSession } from "../src/adapters/pi/witness.mjs";
 import { cmdSummary } from "../src/cli/session-summary.mjs";
 import { isGuardEnabled } from "../src/config/builtin-guards.mjs";
 import { resolveWorkloadThinking, stripStrictFromProviderPayload } from "../src/config/family-policy.mjs";
@@ -169,6 +170,8 @@ export interface ModulatorExtensionOptions {
 	/** Rules to leave out, beside those of the config files. */
 	disabledRules?: string[];
 	noReview?: boolean;
+	/** Set only for the isolated session with a parent-supplied shell tool. */
+	reviewShell?: boolean;
 	/** Loaded model profiles to use instead of the file that the user config names. */
 	modelProfiles?: any[];
 }
@@ -495,6 +498,11 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			type: "boolean",
 			default: false,
 		});
+		pi.registerFlag("modulator-review-shell", {
+			description: "Allow the isolated reviewer to run focused checks in its copy. Commands can access this machine and network.",
+			type: "boolean",
+			default: false,
+		});
 		pi.registerFlag("modulator-review-model", {
 			description: "Model for the isolated review of a build, as provider/model (default: the build's model)",
 			type: "string",
@@ -560,7 +568,8 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		// Set while the build's completion tool waits, which is when a review can run.
 		let reportReviewProgress: ((replies: number) => void) | null = null;
 		let restoreRoleThinking: (() => void) | null = null;
-		let explicitModelRole: V2Role | null = null;
+		let explicitModelSuffix = false;
+		let explicitReviewLevel = false;
 		// Requirements of the matrix recorded for the current build; a certification must cover them and their edge cases.
 		let v2MatrixIds: string[] = [];
 		let v2MatrixRows: any[] = [];
@@ -730,9 +739,10 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			);
 		};
 
+		const reviewTools = options.reviewShell ? [...REVIEW_TOOLS, "bash"] : REVIEW_TOOLS;
 		const syncActiveTools = () => {
 			if (engineKind === "v2" && v2ReviewDepth > 0) {
-				pi.setActiveTools(v2Controller && v2Mode === "active" ? [...REVIEW_TOOLS] : []);
+				pi.setActiveTools(v2Controller && v2Mode === "active" ? [...reviewTools] : []);
 				return;
 			}
 			const allToolNames = new Set(pi.getAllTools().map((tool) => tool.name));
@@ -894,7 +904,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		const applyV2WorkloadThinking = (ctx: ExtensionContext | null, workload: "build" | "review") => {
 			if (!ctx?.model || v2ReviewDepth > 0 || v2Mode !== "active" || typeof pi.setThinkingLevel !== "function") return null;
 			// The direct model suffix also governs builds entered after startup, e.g. from chat.
-			if (workload === explicitModelRole || (workload === "build" && explicitModelRole !== null)) return null;
+			if (workload === "build" ? explicitModelSuffix : explicitReviewLevel) return null;
 			const current = pi.getThinkingLevel();
 			const resolved = resolveWorkloadThinking(formatModelLabel(ctx.model), workload, current);
 			if (!resolved.changed || !resolved.thinking) return null;
@@ -979,14 +989,16 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			const reviewModel = getReviewModel();
 			const reviewer = reviewModel ? splitThinking(reviewModel) : null;
 			const runReview = options.reviewRunner ?? ((params: any) => {
-				const targetModel = reviewer ? reviewer.model : (params.model ?? formatModelLabel(ctx.model));
-				const reviewThinking = resolveWorkloadThinking(targetModel, "review", pi.getThinkingLevel(), {
-					explicitThinking: reviewer?.thinking ?? null,
-				}).thinking;
+				const buildThinking = pi.getThinkingLevel();
 				return runPiSubsessionReview({
 					...piHost(), createExtension: createModulatorExtension,
 					piAi: { isContextOverflow, isRetryableAssistantError },
-					...params, disabledRules: settings.disabledRules, ...(reviewer ? { model: reviewer.model } : {}), thinking: reviewThinking,
+					...params, disabledRules: settings.disabledRules, ...(reviewer ? { model: reviewer.model } : {}),
+					createReviewShell: pi.getFlag("modulator-review-shell") === true ? createReviewShell : undefined,
+					thinkingForModel: (model: ExtensionContext["model"]) =>
+						resolveWorkloadThinking(formatModelLabel(model), "review", buildThinking, {
+							explicitThinking: reviewer?.thinking ?? null,
+						}).thinking,
 					stateDir, recordsDir, eventsDir, modelProfiles, task: buildReviewTask(activeSpec, ctx),
 				});
 			});
@@ -1941,7 +1953,12 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				const roleLower = rawRole.trim().toLowerCase();
 				const chosenRole = rawRole.trim() || loadUserConfig({ checkout: checkoutRoot(ctx.cwd), env }).config.role;
 				v2Role = parseV2Role(chosenRole, "chat");
-				explicitModelRole = modelHasThinkingSuffix(argv, ctx.model) ? v2Role : null;
+				explicitModelSuffix = modelHasThinkingSuffix(argv, ctx.model);
+				// Only a standalone review owns Pi's --thinking flag. An isolated review gets its level from the parent.
+				explicitReviewLevel = v2Role === "review" && (
+					explicitModelSuffix || cliFlagWasPassed(argv, "thinking") ||
+					hasReviewThinkingSuffix(piAgent, ctx.modelRegistry, ctx.model, argv)
+				);
 				v2ChatChosen = parseV2Role(chosenRole, "build") === "chat";
 
 				let explicitMode: V2Mode | null = null;
@@ -1994,7 +2011,8 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			if (engineKind === "v2") {
 				// Pi has already installed the new model's own level.
 				restoreRoleThinking = null;
-				explicitModelRole = null;
+				explicitModelSuffix = false;
+				explicitReviewLevel = false;
 				await v2Controller?.onModelSelect(event, ctx);
 				syncRoleThinking(ctx);
 				refreshV2ExplainForModel(ctx);
@@ -2113,7 +2131,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("tool_call", async (event, ctx) => {
 			if (engineKind === "v2") {
-				if (v2ReviewDepth > 0 && (!v2Controller || v2Mode !== "active" || !REVIEW_TOOLS.includes(event.toolName))) {
+				if (v2ReviewDepth > 0 && (!v2Controller || v2Mode !== "active" || !reviewTools.includes(event.toolName))) {
 					return { block: true, reason: "Tool unavailable in isolated review." };
 				}
 				if (!v2Controller) return;

@@ -554,23 +554,25 @@ test('harness workload levels raise Hy build thinking only in active mode', asyn
   assert.equal(await levelFor('off'), 'low');
 });
 
-test('harness workload levels keep repairs separate from both reviews', async t => {
-  const { outer, cwd } = setup(t);
-  const spec = join(outer, 'spec.md');
-  writeFileSync(spec, 'Make add() add.');
-  const { complete } = scripted([fix('*'), text('Done.'), text(REJECT), fix('+'), text('Fixed.'), bash('git diff HEAD'), text(PASS)]);
-  const levels = [];
-  const handle = thinking => ({
-    label: 'mock/deepseek', thinking, priced: true, withThinking: handle,
-    complete(context) {
-      levels.push(thinking);
-      return complete(context);
-    },
+for (const [label, buildLevel] of [['mock/deepseek', 'off'], ['deepseek/deepseek-flash', 'high']]) {
+  test(`harness workload levels keep ${label} repairs separate from both reviews`, async t => {
+    const { outer, cwd } = setup(t);
+    const spec = join(outer, 'spec.md');
+    writeFileSync(spec, 'Make add() add.');
+    const { complete } = scripted([fix('*'), text('Done.'), text(REJECT), fix('+'), text('Fixed.'), bash('git diff HEAD'), text(PASS)]);
+    const levels = [];
+    const handle = thinking => ({
+      label, thinking, priced: true, withThinking: handle,
+      complete(context) {
+        levels.push(thinking);
+        return complete(context);
+      },
+    });
+    const code = await runCli(cwd, join(outer, 'state'), ['build', spec, '--mode', 'active'], () => handle(buildLevel));
+    assert.equal(code, 0);
+    assert.deepEqual(levels, [buildLevel, buildLevel, 'low', buildLevel, buildLevel, 'low', 'low']);
   });
-  const code = await runCli(cwd, join(outer, 'state'), ['build', spec, '--mode', 'active'], () => handle('off'));
-  assert.equal(code, 0);
-  assert.deepEqual(levels, ['off', 'off', 'low', 'off', 'off', 'low', 'low']);
-});
+}
 
 test('review refuses to write run state inside the original checkout', async t => {
   const { cwd } = setup(t);
@@ -834,6 +836,32 @@ test('a Pi file tool does not wait on a named pipe', { skip: process.platform ==
   await build(repo, complete, { createFileTools });
   assert.match(resultText(contexts[1]), /not a regular file/);
   assert.match(resultText(contexts[2]), /File not found/);
+});
+
+// node --test --test-name-pattern='review test scope' test/harness.test.mjs
+test('review test scope stops a whole shell command before execution and permits an affected file', async t => {
+  const repo = protocolRepo(t);
+  writeFileSync(join(repo.cwd, 'add.test.mjs'), 'console.log("affected test ran")\n');
+  const { complete, contexts } = scripted([
+    bash('echo started > unexpected && node --test | tail'),
+    bash('node --test add.test.mjs'), text(PASS),
+  ]);
+  await build(repo, complete, { role: 'review', mode: 'off' });
+  assert.equal(existsSync(join(repo.cwd, 'unexpected')), false);
+  assert.match(resultText(contexts[1]), /only tests affected/);
+  assert.match(resultText(contexts[2]), /affected test ran/);
+});
+
+test('review test scope leaves builder commands alone and rejects the same suite in self-review', async t => {
+  const repo = setup(t);
+  const command = 'echo builder-marker || npm test';
+  const { complete, contexts } = scripted([
+    bash(command), fix('+'), text('Done.'), bash(command), bash('git diff HEAD'), text(PASS),
+  ]);
+  const result = await build(repo, complete);
+  assert.equal(result.reviewed, true);
+  assert.match(resultText(contexts[1]), /builder-marker/);
+  assert.match(resultText(contexts[4]), /only tests affected/);
 });
 
 test('a review started with --pi-tools can read but not edit or write', async t => {

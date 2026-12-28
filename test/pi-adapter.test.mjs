@@ -194,6 +194,30 @@ test('a blocked call leaves the batching reminder for the next executed call, ev
   assert.ok(steers[0].includes(batch.do.tell));
 });
 
+// node --test --test-name-pattern='review test scope' test/pi-adapter.test.mjs
+test('Pi standalone review test scope blocks before execution and records no verification', async t => {
+  const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
+  t.after(cleanup);
+  const registry = createDefaultRegistry();
+  const adapter = createPiAdapter({ cwd, scratchDir, registry });
+  const engine = createEngine({ packs: [], registry, capabilities: adapter.getCapabilities() });
+  const events = [];
+  const controller = createPiHookController({
+    adapter, engine, cwd, role: 'review', onEvent: event => events.push(event),
+  });
+  const rt = createScriptedPiRuntime({ cwd });
+  controller.attachToPi(rt.pi);
+  await rt.emit('session_start');
+  await rt.emit('turn_start');
+  const result = await rt.invokeTool({
+    toolCallId: 'suite', toolName: 'powershell', input: { command: 'npm.cmd test' }, execute: assert.fail,
+  });
+  assert.equal(result.blocked, true);
+  const denied = events.find(event => event.type === 'tool_result' && event.call_id === 'suite');
+  assert.equal(denied.observations.facts.tool_blocked, true);
+  assert.equal(denied.exit_code, null);
+});
+
 // node --test --test-name-pattern='blocked listing' test/pi-adapter.test.mjs
 test('a blocked listing leaves the caller reminder for the next review result', async t => {
   const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
@@ -2079,6 +2103,51 @@ test('Snapshots and review copies leave out nested checkouts and ignored files',
   git('read-tree', '--empty');
   assert.equal(captureGitObservation(repoDir).missing, null);
   checkCopy(true);
+});
+
+// node --test --test-name-pattern='Pi certification evidence follows shell' test/pi-adapter.test.mjs
+test('Pi certification evidence follows shell edits even when the same command includes a check', async t => {
+  const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
+  t.after(cleanup);
+  const adapter = createPiAdapter({ cwd, scratchDir });
+  const controller = createPiHookController({ adapter, engine: createStatefulMockEngine({}), cwd, role: 'build' });
+  await controller.onSessionStart();
+  const pass = command => controller.onToolResult({ toolName: 'shell', input: { command }, exitCode: 0 });
+  const evidence = () => controller.getState().verificationEvidence;
+  const edit = `echo 'export const ready = true;' > src/app.mjs`;
+
+  await pass('npm test');
+  await pass("grep -F 'writeFileSync(' src/app.mjs");
+  await pass('echo ok > ../report.md');
+  assert.equal(evidence().hasEditedFile, false);
+  assert.ok(evidence().passingCommandsSinceLastEdit.includes('npm test'));
+
+  await pass(`${edit} && npm test && ${edit}`);
+  assert.equal(evidence().hasEditedFile, true);
+  assert.deepEqual(evidence().passingCommandsSinceLastEdit, []);
+  assert.ok(evidence().passingCommands.includes('npm test'));
+
+  await pass(`exit 0 && ${edit} && npm test`);
+  assert.deepEqual(evidence().passingCommandsSinceLastEdit, []);
+  await pass(`${edit} && npm test || true`);
+  assert.deepEqual(evidence().passingCommandsSinceLastEdit, []);
+});
+
+// node --test --test-name-pattern='Pi certification evidence expires on PowerShell' test/pi-adapter.test.mjs
+test('Pi certification evidence expires on PowerShell redirects even when the check cannot be verified', async t => {
+  const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
+  t.after(cleanup);
+  const adapter = createPiAdapter({ cwd, scratchDir });
+  const controller = createPiHookController({ adapter, engine: createStatefulMockEngine({}), cwd, role: 'build' });
+  await controller.onSessionStart();
+  const run = command => controller.onToolResult({ toolName: 'powershell', input: { command }, exitCode: 0 });
+  await run('npm test');
+  await run(`echo "test('new', () => {})" >> test/store.test.mjs && npm test`);
+
+  const evidence = controller.getState().verificationEvidence;
+  assert.equal(evidence.hasEditedFile, true);
+  assert.deepEqual(evidence.passingCommandsSinceLastEdit, []);
+  assert.deepEqual(evidence.passingCommands, ['npm test']);
 });
 
 // node --test --test-name-pattern='Pi certification evidence' test/pi-adapter.test.mjs
