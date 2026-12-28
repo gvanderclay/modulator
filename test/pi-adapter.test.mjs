@@ -2940,7 +2940,9 @@ test('reviewer text cannot pass for another finding or for a message from Modula
 const REVIEW_REQUEST = '## REQ-1: Greeting\nThe greeting must be `bye`, **not** hello.';
 
 /** A build whose first review found two blocking problems and one advisory. */
-async function buildWithOpenFindings(t, { requirements = REVIEW_REQUEST, reviewLimit = 1, secondLookRunner, repairReview } = {}) {
+async function buildWithOpenFindings(t, {
+  requirements = REVIEW_REQUEST, reviewLimit = 1, secondLookRunner, repairReview, getActiveTools, getRequirements,
+} = {}) {
   const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
   t.after(cleanup);
   const edit = text => writeFileSync(join(cwd, 'src/app.mjs'), text);
@@ -2962,7 +2964,9 @@ async function buildWithOpenFindings(t, { requirements = REVIEW_REQUEST, reviewL
     onEvaluate: e => e.finish_status === 'attempt' && e.role === 'build' && reviews < reviewLimit
       ? [{ rule_id: 'audit', action_type: 'review', target: 'review' }] : [],
   });
-  const controller = createPiHookController({ adapter, engine, role: 'build', secondLookRunner, repairReview });
+  const controller = createPiHookController({
+    adapter, engine, role: 'build', secondLookRunner, repairReview, getActiveTools, getRequirements,
+  });
   const { ctx, uiNotices } = createScriptedPiRuntime({ cwd });
   const answer = (fixed, ...rejected) => controller.onFinishAttempt({
     requirements, fixed_findings: fixed,
@@ -2971,8 +2975,54 @@ async function buildWithOpenFindings(t, { requirements = REVIEW_REQUEST, reviewL
   const finish = (...rejected) => answer([], ...rejected);
   const review = await finish();
   assert.match(review.reason, /check each finding against the spec/);
-  return { cwd, controller, ctx, uiNotices, edit, answer, finish, reviewCount: () => reviews };
+  return { cwd, controller, ctx, uiNotices, edit, answer, finish, review, reviewCount: () => reviews };
 }
+
+test('a build without modulator_complete_build answers multi-finding repairs via diff change and follow-up review', async t => {
+  const { controller, ctx, edit, review, reviewCount } = await buildWithOpenFindings(t, {
+    reviewLimit: 2,
+    getActiveTools: () => ['read', 'bash', 'edit', 'write'],
+    getRequirements: () => [REVIEW_REQUEST],
+  });
+  assert.doesNotMatch(review.reason, /modulator_complete_build/);
+  assert.match(review.reason, /Rejected <number>/);
+
+  // Repair both blocking findings and finish with plain text (no completion tool)
+  edit('export const greet = (x) => (x == null ? "bye" : "bye");\n');
+  controller.onMessageEnd({ message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done files=1 check=pass' }] } });
+  const settled = await controller.onAgentBeforeSettle({ outcome: 'done' }, ctx);
+  assert.equal(settled, undefined);
+  assert.equal(reviewCount(), 2);
+});
+
+test('a build without modulator_complete_build accepts text-based Rejected lines on settle', async t => {
+  const { controller, ctx, uiNotices, reviewCount } = await buildWithOpenFindings(t, {
+    reviewLimit: 1,
+    getActiveTools: () => ['read', 'bash', 'edit', 'write'],
+    getRequirements: () => [REVIEW_REQUEST],
+  });
+  const reply = [
+    'done files=1 check=pass',
+    'Rejected 1: "The greeting must be `bye`, **not** hello."',
+    'Rejected 3 evidence: src/app.mjs:1: export const greet = () => "bye";',
+  ].join('\n');
+  controller.onMessageEnd({ message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] } });
+  const settled = await controller.onAgentBeforeSettle({ outcome: 'done' }, ctx);
+  assert.equal(settled, undefined);
+  assert.equal(reviewCount(), 1);
+  const notice = uiNotices.find(n => /rejected these review findings/i.test(n.msg));
+  assert.ok(notice);
+  assert.match(notice.msg, /Say hello/);
+  assert.match(notice.msg, /Handle null/);
+});
+
+test('a build with modulator_complete_build active keeps completion-tool guidance for multiple findings', async t => {
+  const { review } = await buildWithOpenFindings(t, {
+    reviewLimit: 2,
+    getActiveTools: () => ['read', 'bash', 'edit', 'write', 'modulator_complete_build'],
+  });
+  assert.match(review.reason, /modulator_complete_build/);
+});
 
 // node --test --test-name-pattern='instruction to sort findings' test/pi-adapter.test.mjs
 test('the builder does not get the reviewer instruction to sort findings', async t => {

@@ -46,6 +46,7 @@ import {
   sha256Prefixed,
 } from './observations.mjs';
 import { citesSource, describeFinding, findingsToAnswer, listFindings, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
+import { splitReport } from '../../harness/review.mjs';
 import { reviewFinishFields, splitThinking } from './spawn-review.mjs';
 import { resolveWitnessModel } from '../../config/user-config.mjs';
 import { formatReplayMessage, formatWitnessMessage, oneLine } from './witness.mjs';
@@ -518,6 +519,7 @@ export function createPiHookController({
   initialSeq = 0,
   baselineTree = null, // The Git tree at the start of a build that began with uncommitted changes.
   getActiveTools = null, // Names of the tools the model can call now. Omit when unknown.
+  getRequirements = null, // Spec and user messages for verifying text-based finding rejections when no completion tool is active.
   reviewBrief = null, // Describes the change for a review the user starts. Omit for other reviews.
   onEvent = null,
   onDelivery = null,
@@ -665,6 +667,32 @@ export function createPiHookController({
 
   function elapsedMs() {
     return Math.max(0, Math.floor(clock() - startedAtMs));
+  }
+
+  const TEXT_REJECTION_HELP = 'Write one line per rejection in your final reply. For a requirement conflict use Rejected <number>: "<exact words from the task>". For a factual error use Rejected <number> evidence: <path>:<line>: <exact source text, 8+ characters>. The user must verify your interpretation.';
+
+  function canUseCompletionTool() {
+    if (!getActiveTools) return true;
+    const active = getActiveTools();
+    return !Array.isArray(active) || active.includes('modulator_complete_build');
+  }
+
+  function effectiveFixHelp() {
+    return canUseCompletionTool() ? fixHelp : null;
+  }
+
+  function effectiveRejectionHelp() {
+    return canUseCompletionTool() ? rejectionHelp : TEXT_REJECTION_HELP;
+  }
+
+  function messageText(message) {
+    if (!message) return '';
+    if (typeof message.content === 'string') return message.content;
+    if (!Array.isArray(message.content)) return '';
+    return message.content
+      .filter(block => block?.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n');
   }
 
   function shellFact() {
@@ -2332,7 +2360,7 @@ export function createPiHookController({
           refused: true,
           reason: [
             verdictRefusalReason, reviewOut.repairPrompt,
-            rr.verdict === 'needs-fix' && [fixHelp, `Reject incorrect findings with evidence. ${rejectionHelp}`].filter(Boolean).join(' '),
+            rr.verdict === 'needs-fix' && [effectiveFixHelp(), `Reject incorrect findings with evidence. ${effectiveRejectionHelp()}`].filter(Boolean).join(' '),
           ].filter(Boolean).join('\n') ||
             reviewOut.failure_reason || 'Isolated review did not pass.',
           reviewResult: rr,
@@ -2617,7 +2645,7 @@ export function createPiHookController({
     }
     const failedRejection = number => rejections.some(r => r.finding === number);
     const unrejected = review.open.filter(number => !isRejected(number));
-    const changeAnswersAll = changed && (fixHelp === null || unrejected.length === 1);
+    const changeAnswersAll = changed && (effectiveFixHelp() === null || unrejected.length === 1);
     // Report explicit fixes for any finding. Only required answers can be inferred from an edit.
     if (repaired) {
       for (let number = 1; number <= findingCount; number++) {
@@ -2649,7 +2677,7 @@ export function createPiHookController({
         accepted: false, refused: true, hold: 'findings',
         reason: [
           'Cannot finish yet. These review findings are neither fixed nor rejected:', list, ...problems,
-          ['Fix each correct finding.', fixHelp, rejectionHelp].filter(Boolean).join(' '),
+          ['Fix each correct finding.', effectiveFixHelp(), effectiveRejectionHelp()].filter(Boolean).join(' '),
           'If you finish again without doing either, the build stops and the user is told that these findings are open.',
         ].join('\n'),
       };
@@ -2744,9 +2772,19 @@ export function createPiHookController({
       })) review = null;
     }
 
+    const textReport = !review && role === 'build' && !canUseCompletionTool()
+      ? splitReport(messageText(finalMessage))
+      : null;
     const finish = review
       ? { finish_kind: 'review_verdict', ...review, finish_ends: settleContinued }
-      : { finish_kind: role === 'chat' ? 'reply' : 'stop' };
+      : {
+          finish_kind: role === 'chat' ? 'reply' : 'stop',
+          ...(textReport?.brief ? { review_brief: textReport.brief } : {}),
+          ...(textReport?.rejections?.length ? {
+            rejected_findings: textReport.rejections,
+            ...(getRequirements ? { requirements: getRequirements(ctx) } : {}),
+          } : {}),
+        };
     const result = await onFinishAttempt(finish, ctx);
     if (review) verdictRefused = false; // Another reply can correct a verdict given in a reply.
     if (currentMode === 'silent' || adapter.getMode() !== 'active' || cancellationRecorded ||

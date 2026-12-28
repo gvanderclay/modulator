@@ -1236,6 +1236,10 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				},
 				initialSeq: v2SessionNextSeq.get(sessionId) ?? 0,
 				getActiveTools: () => pi.getActiveTools(),
+				getRequirements: (finishCtx: any) => {
+					const sourceCtx = finishCtx ?? lastCtx;
+					return [activeSpec?.markdown, ...(sourceCtx ? userMessages(sourceCtx, true) : [])];
+				},
 				secondLookModel,
 				secondLookRunner,
 				witness,
