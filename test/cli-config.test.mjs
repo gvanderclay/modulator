@@ -98,6 +98,7 @@ test('show names the source of each setting, and validate reports problems of bo
     mode: { value: 'active', source: project },
     role: { value: 'chat', source: 'default' },
     notices: { value: 'on', source: 'default' },
+    checkout_boundary: { value: 'strict', source: 'default' },
     capture_events: { value: 'off', source: 'default' },
     model_profiles: { value: null, source: 'default' },
     opinions: { value: ['test-first'], source: path },
@@ -121,9 +122,10 @@ test('show names the source of each setting, and validate reports problems of bo
 test('set saves event capture and model profiles, and refuses a value that a session would ignore', (t) => {
   const { run, read } = workspace(t);
   run(['set', 'capture_events', 'on']);
+  run(['set', 'checkout_boundary', 'writes-only']);
   run(['set', 'model_profiles', '{"file": "/private/profiles.json", "context": "exact"}']);
-  assert.deepEqual(read(), { capture_events: 'on', model_profiles: { file: '/private/profiles.json', context: 'exact' } });
-  for (const [key, value] of [['capture_events', '1'], ['model_profiles', '/private/profiles.json'], ['model_profiles', '{"file": "profiles.json", "context": "exact"}']]) {
+  assert.deepEqual(read(), { capture_events: 'on', checkout_boundary: 'writes-only', model_profiles: { file: '/private/profiles.json', context: 'exact' } });
+  for (const [key, value] of [['capture_events', '1'], ['checkout_boundary', 'loose'], ['model_profiles', '/private/profiles.json'], ['model_profiles', '{"file": "profiles.json", "context": "exact"}']]) {
     assert.throws(() => run(['set', key, value]), new RegExp(key));
   }
 });

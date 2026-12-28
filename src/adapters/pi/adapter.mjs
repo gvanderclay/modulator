@@ -32,6 +32,7 @@ import {
 import { normalizeWindowsStoredPathInMessage } from '../../transforms/store-and-reference.mjs';
 
 const FILE_PATH_TOOLS = new Set(['read', 'edit', 'write', 'find', 'ls', 'grep']);
+const WRITE_FILE_TOOLS = new Set(['edit', 'write']);
 
 function reviewPrompt(message, reviewBrief) {
   if (!message || message === '[unavailable]') return '';
@@ -219,12 +220,18 @@ function holdsAttachedSpec(spec, absPath) {
  * `attachedSpec` is the spec it may read there: its `realPath` and `markdown` when it was attached.
  */
 export function defaultSafetyApprovalCheck({
-  tool, input, cwd, enforceCheckoutBoundary = true, storedOutputs = null, attachedSpec = null,
+  tool, input, cwd, enforceCheckoutBoundary = true, checkoutBoundary = null, storedOutputs = null, attachedSpec = null,
 }) {
   if (!isPlainObject(input)) {
     return { approved: false, reason: 'Tool input must be a plain object' };
   }
-  if (enforceCheckoutBoundary && cwd && FILE_PATH_TOOLS.has(tool)) {
+  const effectiveBoundary = !enforceCheckoutBoundary ? 'off' : (checkoutBoundary ?? 'strict');
+  const checkedTools = effectiveBoundary === 'strict'
+    ? FILE_PATH_TOOLS
+    : effectiveBoundary === 'writes-only'
+      ? WRITE_FILE_TOOLS
+      : null;
+  if (checkedTools && cwd && checkedTools.has(tool)) {
     const rawPath = typeof input.path === 'string' ? input.path : typeof input.file === 'string' ? input.file : null;
     if (rawPath) {
       const check = resolveInsideCheckout(cwd, rawPath);
@@ -305,6 +312,7 @@ export function createPiAdapter(options = {}) {
   const registry = options.registry ?? null;
   const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
   const enforceCheckoutBoundary = options.enforceCheckoutBoundary !== false;
+  const checkoutBoundary = !enforceCheckoutBoundary ? 'off' : (options.checkoutBoundary ?? 'strict');
   const preferWorktree = options.preferWorktree !== false;
   const customApprovalCheck = typeof options.approvalCheck === 'function' ? options.approvalCheck : null;
   const reviewRunner = typeof options.reviewRunner === 'function' ? options.reviewRunner : null;
@@ -381,7 +389,7 @@ export function createPiAdapter(options = {}) {
     const sessionState = ensureSessionState(event?.session_id);
     const { cwd } = sessionState;
     const builtIn = defaultSafetyApprovalCheck({
-      tool, input, cwd, enforceCheckoutBoundary,
+      tool, input, cwd, enforceCheckoutBoundary, checkoutBoundary,
       storedOutputs: storedOutputsFor(event?.session_id), attachedSpec: attachedSpec(),
     });
     let result = builtIn;

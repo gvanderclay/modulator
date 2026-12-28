@@ -125,7 +125,7 @@ export function effectiveSettings(root, adapterId, env) {
   const checkout = checkoutRoot(root);
   const cwd = adapterId === 'pi' ? root : checkout;
   const {
-    mode, role, notices, captureEvents, modelProfiles, stacks, opinions, models, disabledRules, sources, warnings, notes, userConfigPath: path,
+    mode, role, notices, checkoutBoundary, captureEvents, modelProfiles, stacks, opinions, models, disabledRules, sources, warnings, notes, userConfigPath: path,
   } = resolveSessionConfig({ adapterId, cwd, checkout, env });
   const project = loadRepoConfig(cwd).config ?? {};
   const namedStacks = [...(project.stacks ?? []), ...(stacks ?? []), ...(project.extra_stacks ?? [])];
@@ -138,6 +138,7 @@ export function effectiveSettings(root, adapterId, env) {
       mode: entry(mode, sources.mode),
       role: entry(role, sources.role),
       notices: entry(notices, sources.notices),
+      checkout_boundary: entry(checkoutBoundary, sources.checkoutBoundary),
       capture_events: entry(captureEvents ? 'on' : 'off', sources.captureEvents),
       model_profiles: entry(modelProfiles, sources.modelProfiles),
       opinions: entry(opinions, sources.opinions),

@@ -1145,6 +1145,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				allowReviewCalls,
 				reviewRunner,
 				budgets,
+				checkoutBoundary: v2ReviewDepth > 0 ? "strict" : settings.checkoutBoundary,
 				storedOutputs: v2StoredOutputs,
 				attachedSpec: () => activeSpec,
 				...(options.clock ? { clock: options.clock } : {}),

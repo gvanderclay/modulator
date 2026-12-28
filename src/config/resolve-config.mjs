@@ -6,7 +6,7 @@
 import { parseCommaList, parseStackChoice } from '../adapters/env.mjs';
 import { RUN_MODE_SET } from '../contracts/index.mjs';
 import { loadRepoConfig } from '../packs/loader.mjs';
-import { loadUserConfig, resolveNotices } from './user-config.mjs';
+import { CHECKOUT_BOUNDARY_VALUES, loadUserConfig, resolveNotices } from './user-config.mjs';
 
 export const REPO_CONFIG_SOURCE = '.modulator/config.json';
 const MODELS = Object.freeze({
@@ -69,6 +69,14 @@ export function resolveSessionConfig({
   sources.captureEvents = user.config.capture_events ? user.path : 'default';
   sources.modelProfiles = user.config.model_profiles ? user.path : 'default';
 
+  const explicitCheckoutBoundary = chosen('checkoutBoundary', 'MODULATOR_CHECKOUT_BOUNDARY');
+  const wantedCheckoutBoundary = text(explicitCheckoutBoundary);
+  if (wantedCheckoutBoundary && !CHECKOUT_BOUNDARY_VALUES.includes(wantedCheckoutBoundary)) {
+    throw new Error(`Invalid checkout_boundary "${explicitCheckoutBoundary.value}" from ${explicitCheckoutBoundary.source}. Use strict, writes-only or off.`);
+  }
+  const checkoutBoundary = wantedCheckoutBoundary || user.config.checkout_boundary || 'strict';
+  sources.checkoutBoundary = wantedCheckoutBoundary ? explicitCheckoutBoundary.source : user.config.checkout_boundary ? user.path : 'default';
+
   const explicitRole = chosen('role', 'MODULATOR_ROLE');
   const role = text(explicitRole) || user.config.role || (adapterId === 'strix' ? 'build' : 'chat');
   sources.role = text(explicitRole) ? explicitRole.source : user.config.role ? user.path : 'default';
@@ -108,6 +116,7 @@ export function resolveSessionConfig({
   return {
     mode, role, stacks, opinions, models,
     notices: notices.value,
+    checkoutBoundary,
     captureEvents: user.config.capture_events === 'on',
     modelProfiles: user.config.model_profiles ?? null,
     disabledRules: [...disabled.keys()],

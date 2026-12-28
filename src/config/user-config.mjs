@@ -21,7 +21,8 @@ const MAX_WITNESS_MODELS = 2;
 const MAX_DISABLED_RULES = 200;
 export const MAX_USER_CONFIG_BYTES = 64 * 1024;
 export const USER_CONFIG_SCHEMA_VERSION = 'pathguided-modulator-user-config/v2';
-export const USER_SETTINGS = Object.freeze(['mode', 'role', 'notices', 'opinions', ...USER_MODEL_KEYS, WITNESS_KEY, 'disabled_rules', 'capture_events', 'model_profiles']);
+export const CHECKOUT_BOUNDARY_VALUES = Object.freeze(['strict', 'writes-only', 'off']);
+export const USER_SETTINGS = Object.freeze(['mode', 'role', 'notices', 'checkout_boundary', 'opinions', ...USER_MODEL_KEYS, WITNESS_KEY, 'disabled_rules', 'capture_events', 'model_profiles']);
 const RE_SLUG = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const OPINIONS_DIR = fileURLToPath(new URL('../../packs/opinion/', import.meta.url));
 
@@ -121,6 +122,7 @@ export function readUserSetting(key, raw) {
   // A saved `review` would turn every session into a review, so only the command or a variable starts one.
   if (key === 'role') return ['chat', 'build'].includes(raw) ? { value: raw } : { problem: 'is not chat or build' };
   if (key === 'notices' || key === 'capture_events') return ['on', 'off'].includes(raw) ? { value: raw } : { problem: 'is not on or off' };
+  if (key === 'checkout_boundary') return CHECKOUT_BOUNDARY_VALUES.includes(raw) ? { value: raw } : { problem: 'is not strict, writes-only or off' };
   if (key === 'model_profiles') {
     const { file, context } = raw ?? {};
     return typeof file === 'string' && nodePath.isAbsolute(file) && typeof context === 'string' && context
