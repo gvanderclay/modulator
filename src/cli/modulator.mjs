@@ -29,7 +29,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { explainStackFile, formatStackFile } from './stack-explain.mjs';
-import { canonicalizeRepoPath, checkStoreFile, isPathInsideDir, writeFileAtomic } from '../packs/local-files.mjs';
+import { canonicalizeRepoPath, checkStoreFile, isPathInsideDir, stringifyYaml, writeFileAtomic } from '../packs/local-files.mjs';
 import { buildPiAdapterCapabilities } from '../adapters/pi/index.mjs';
 import { buildHermesAdapterCapabilities } from '../adapters/hermes/index.mjs';
 import { buildClaudeCodeAdapterCapabilities, resolveHookConfig } from '../adapters/claude-code/index.mjs';
@@ -56,7 +56,10 @@ import {
 } from '../contracts/index.mjs';
 import { createEngine } from '../core/index.mjs';
 import { loadModelProfiles } from '../config/model-profiles.mjs';
-import { resolveFamilyPolicy } from '../config/family-policy.mjs';
+import {
+  getCustomBehavioralOverrides, resolveBehavioralProfile, resolveFamilyPolicy, setCustomBehavioralOverrides,
+} from '../config/family-policy.mjs';
+import { loadBehavioralProfileOverrides } from '../config/behavioral-profiles.mjs';
 import { describeGuards } from '../config/builtin-guards.mjs';
 import { resolveSessionConfig } from '../config/resolve-config.mjs';
 import { profileRules } from '../core/model-profiles.mjs';
@@ -93,6 +96,7 @@ import {
   enginePackOptions,
   formatExplain,
   loadPackFile,
+  loadRepoConfig,
   loadRepoModulatorDir,
   resolvePacks,
 } from '../packs/index.mjs';
@@ -127,11 +131,11 @@ Commands:
 
   init [options]
       Detect the stacks of a project and print the commands that start each harness found on PATH.
-      Writes .modulator/config.json only with --mode, --stack or --write-repo-config. Starts nothing
+      Writes .modulator/config.yaml only with --stack or --write-repo-config. Starts nothing
       and never shows credentials.
       Options:
         --cwd <dir>            Project directory (default: cwd; --repo also works)
-        --mode <active|silent|off> Store this mode in the project config
+        --mode <active|silent|off> Mode for printed harness commands
         --stack <name[,name]|none> Store a fixed list of stack packs there, which turns automatic detection off
         --write-repo-config    Create the project config without other settings
         --shell <posix|powershell|cmd> Syntax of the printed commands (default: PowerShell on Windows outside
@@ -149,22 +153,24 @@ Commands:
         --write-user-config    Save the chosen models and opinions in the user config, so that the printed
                                commands need no options for them. Keeps its other settings and a .bak copy,
                                and refuses a file inside the project
+        --config <path>        Override the user config file path
         --dry-run              Show the changes without writing any file
         --force                Replace an existing project config that differs
         --json                 Emit structured JSON output
 
   config <path|show|init|set|unset|validate> [options]
-      Your own settings for every project and harness: mode, opinions, review_model, second_look_model,
-      witness_models, disabled_rules, notices, checkout_boundary, role, capture_events and model_profiles. Set
-      MODULATOR_USER_CONFIG to use another file.
+      Your own YAML settings (~/.config/modulator/config.yaml) for every project and harness:
+      role, notices, checkout_boundary, opinions, review_model, second_look_model, witness_models,
+      review_shell, disabled_rules, capture_events and behavioral_profiles. Pass --config <path> to use another file.
       Subcommands:
         path                   Print where the file is on this computer
         show                   Print the settings that apply here, and where each comes from
         init                   Create the file with the default settings
         set <key> <value>      Check and save a setting. Separate the items of a list with commas
         unset <key>            Remove a setting
-        validate               Check the user config and the project's .modulator/config.json
+        validate               Check the user config and the project's .modulator/config.yaml
       Options:
+        --config <path>        Override the user config file path
         --adapter <name>       Show the settings for this harness (default: pi)
         --repo <path>          Project directory (default: cwd)
         --force                Let set save a rule ID that is not known here
@@ -196,8 +202,9 @@ Commands:
       Options:
         --spec <path>          File with the task or specification
         --prompt <text>        Task as text. With --spec, it comes before the file
+        --config <path>        Override the user config file path
         --model <provider/model[:thinking][,model2]|auto> One or two models (default: witness_models in
-                               ~/.config/modulator/config.json, then auto). "auto" takes a model from a
+                               the user config, then auto). "auto" takes a model from a
                                provider that you have credentials for
         --base <git-ref>       Check everything that differs from this commit (default: HEAD, so only
                                uncommitted changes)
@@ -405,15 +412,19 @@ const BUILT_IN_RULES = Object.freeze({
 });
 const SUPPORTED_ADAPTERS = Object.freeze(Object.keys(ADAPTER_CAPABILITY_BUILDERS));
 
-function resolveAdapterCapabilities(adapterName = 'pi', repoPath, discovered, settings) {
+function configEnv(flags) {
+  return flags.config !== undefined ? { ...process.env, MODULATOR_USER_CONFIG: flags.config } : process.env;
+}
+
+function resolveAdapterCapabilities(adapterName = 'pi', repoPath, discovered, settings, env = process.env) {
   let limits;
   let adapterRules = {};
   const host = { 'claude-code': CLAUDE_CODE_HOST, codex: CODEX_HOST }[adapterName];
   if (host) {
     const root = checkoutRoot(repoPath ?? process.cwd());
-    settings ??= resolveSessionConfig({ adapterId: adapterName, cwd: root });
-    const cfg = resolveHookConfig(process.env, host);
-    const prepared = prepareClaudeReviews(cfg, process.env, root, settings, discovered?.packs, host);
+    settings ??= resolveSessionConfig({ adapterId: adapterName, cwd: root, env });
+    const cfg = resolveHookConfig(env, host);
+    const prepared = prepareClaudeReviews(cfg, env, root, settings, discovered?.packs, host);
     if (discovered) {
       discovered.packs = prepared.packs;
       const checksEnabled = settings.mode === 'active' && cfg.role === 'build';
@@ -485,7 +496,7 @@ const commands = {
   'distill trial': [2, 'rule', 'rule-id', 'events', 'labels', 'out', 'records-out', 'events-out', 'run', ...packFlags],
   'distill decide': [2, 'silent', 'screen', 'paired'],
 };
-const commonFlags = ['help', 'json', 'repo', 'state-dir', 'version'];
+const commonFlags = ['help', 'json', 'repo', 'state-dir', 'config', 'version'];
 const options = Object.fromEntries([...commonFlags, ...Object.values(commands).flatMap(([, ...names]) => names)]
   .map(name => [name, {
     type: BOOLEAN_FLAGS.has(name) ? 'boolean' : 'string',
@@ -507,7 +518,9 @@ function parseCliArgs(argv) {
     if (kind !== 'option') continue;
     if (!commonFlags.includes(name) && !allowed.includes(name)) throw new Error(`Invalid option for ${key}: --${name}`);
     if (!options[name].multiple && seenFlags.has(name)) throw new Error(`Duplicate option --${name}`);
-    if (typeof value === 'string' && !value.trim()) throw new Error(`Flag --${name} requires a non-empty value`);
+    // The launch commands printed by init cannot carry an empty config override.
+    const disablesUserConfig = name === 'config' && value === '' && command !== 'init';
+    if (typeof value === 'string' && !value.trim() && !disablesUserConfig) throw new Error(`Flag --${name} requires a non-empty value`);
     seenFlags.add(name);
   }
 
@@ -576,13 +589,13 @@ function makeRecordStore(flags, repoPath) {
 }
 
 /** The settings of a session and where each comes from. The rules below show the stacks and the disabled rules. */
-function formatSettings({ mode, role, opinions, models, sources, warnings, notes, userConfigPath }) {
+function formatSettings({ role, opinions, models, sources, warnings, notes, userConfigPath }) {
   const where = !userConfigPath ? 'off' : existsSync(userConfigPath) ? userConfigPath : `${userConfigPath} (not created)`;
   const chosen = Object.entries({ review: models.review, 'second look': models.secondLook, witness: models.witness })
     .map(([check, model], i) => model && `${check} ${model} (${sources.models[['review', 'secondLook', 'witness'][i]]})`).filter(Boolean);
   return [
     `User config: ${where}`,
-    `Settings: mode ${mode} (${sources.mode}), role ${role} (${sources.role}), stacks from ${sources.stacks}`,
+    `Settings: role ${role} (${sources.role}), stacks from ${sources.stacks}`,
     ...(opinions.length ? [`Opinions: ${opinions.join(', ')} (${sources.opinions})`] : []),
     ...(chosen.length ? [`Models for checks: ${chosen.join(', ')}`] : []),
     ...warnings.map((warning) => `Warning: ${warning}.`),
@@ -590,10 +603,24 @@ function formatSettings({ mode, role, opinions, models, sources, warnings, notes
   ];
 }
 
+function describeGuardSelector({ families, traits }) {
+  const parts = [];
+  if (Array.isArray(families) && families.length > 0) parts.push(families.join(', '));
+  if (traits) {
+    const clauses = Array.isArray(traits) ? traits : [traits];
+    parts.push(
+      clauses
+        .map((c) => Object.entries(c).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('|') : v}`).join(' & '))
+        .join(' | '),
+    );
+  }
+  return parts.join('; ') || 'model traits';
+}
+
 function formatGuards(guards) {
   const names = (state, describe = ({ id }) => id) => guards.filter(({ enabled }) => enabled === state).map(describe);
   const off = names(false, ({ id, source }) => `${id} (${source})`);
-  const byModel = names(null, ({ id, families }) => `${id} (${families.join(', ')})`);
+  const byModel = names(null, (entry) => `${entry.id} (${describeGuardSelector(entry)})`);
   return [
     `Built-in guards on, by file type and not by stack pack: ${names(true).join(', ') || 'none'}`,
     ...(byModel.length ? [`Built-in guards on for some model families: ${byModel.join(', ')}`] : []),
@@ -605,9 +632,26 @@ function cmdExplain(flags, io) {
   const adapterId = flags.adapter ?? 'pi';
   const headless = adapterId !== 'pi';
   const repoPath = flags.repo ? resolve(flags.repo) : headless ? checkoutRoot(process.cwd()) : process.cwd();
+  const checkout = checkoutRoot(repoPath);
+  const effectiveEnv = configEnv(flags);
   const settings = resolveSessionConfig({
-    adapterId, cwd: repoPath, checkout: checkoutRoot(repoPath), cliFlags: { stacks: flags.stack?.join(',') },
+    adapterId, cwd: repoPath, checkout, env: effectiveEnv, cliFlags: { stacks: flags.stack?.join(',') },
   });
+  const previous = getCustomBehavioralOverrides();
+  try {
+    loadBehavioralProfileOverrides(
+      checkout,
+      effectiveEnv,
+      message => io.stderr(message + '\n'),
+      { setting: settings.behavioralProfiles },
+    );
+    return explainWithProfiles(flags, io, adapterId, repoPath, checkout, settings, effectiveEnv);
+  } finally {
+    setCustomBehavioralOverrides(previous);
+  }
+}
+
+function explainWithProfiles(flags, io, adapterId, repoPath, checkout, settings, effectiveEnv = process.env) {
   const { stacks } = settings;
   const extraPackPaths = (flags.pack ?? []).map((p) => resolve(p));
   const includeUniversal = flags['no-universal'] ? false : undefined;
@@ -629,7 +673,7 @@ function cmdExplain(flags, io) {
     includeFailedTeamPacks: true,
   });
 
-  const adapter = resolveAdapterCapabilities(adapterId, repoPath, discovered, settings);
+  const adapter = resolveAdapterCapabilities(adapterId, repoPath, discovered, settings, effectiveEnv);
   const { capabilities, adapterRules } = adapter;
   const packs = ['opencode', 'opencode2', 'kilo'].includes(adapter.id) ? optionalShippedStacks(discovered.packs, packsDir) : discovered.packs;
   const resolution = resolvePacks(packs, {
@@ -644,7 +688,7 @@ function cmdExplain(flags, io) {
     disabledAutomaticRules: { codex: CODEX_BUILT_IN_RULES, agy: AGY_BUILT_IN_RULES, omp: OMP_BUILT_IN_RULES, cursor: CURSOR_BUILT_IN_RULES, cline: CLINE_BUILT_IN_RULES, strix: STRIX_BUILT_IN_RULES }[adapter.id],
     model,
     // Both headless plugins check enabled rules at startup before the model is known.
-    checkCapabilitiesBeforeModel: headless,
+    checkCapabilitiesBeforeModel: adapterId !== 'pi',
     repoBudgets: discovered.config?.budgets ?? null,
   });
 
@@ -667,16 +711,18 @@ function cmdExplain(flags, io) {
     combinedIssues.push(iss);
   }
   const ok = discovered.ok && resolution.ok;
-  const profiles = settings.modelProfiles && ok
-    ? loadModelProfiles(adapter.adapter_id, checkoutRoot(repoPath), registry, process.env, message => io.stderr(message + '\n'))
+  const profiles = ok
+    ? loadModelProfiles(adapter.adapter_id, checkout, registry, effectiveEnv, message => io.stderr(message + '\n'))
     : [];
-  const reminders = profileRules(profiles.filter(p => !model || model === p.target.model), {
+  const applicable = profiles.filter(p => !model || model === p.target.model);
+  const reminders = profileRules(applicable, {
     registry, capabilities, blocked: new Set(resolution.explain.map(r => r.rule_id)),
   }).map(({ rule, pack_id, pack_digest, profileModel }) =>
     ({ model: profileModel, role: rule.when.role, rule_id: rule.id, pack_id, pack_digest }));
 
   const guards = describeGuards({ adapterId, model, disabledRules: settings.disabledRules });
   const familyPolicy = flags.model ? resolveFamilyPolicy(flags.model) : null;
+  const behavioralProfile = flags.model ? resolveBehavioralProfile(flags.model) : null;
   if (flags.json) {
     io.stdout(
       `${JSON.stringify(
@@ -691,14 +737,17 @@ function cmdExplain(flags, io) {
           repo_path: discovered.repo_path,
           config_path: discovered.config_path,
           settings: {
-            mode: settings.mode, role: settings.role, opinions: settings.opinions, models: settings.models,
+            role: settings.role,
+            opinions: settings.opinions, models: settings.models,
+            behavioral_profiles: settings.behavioralProfiles,
             sources: settings.sources, user_config_path: settings.userConfigPath,
             warnings: settings.warnings, notes: settings.notes,
           },
           guards,
           explain: resolution.explainReport,
           ...(familyPolicy ? { family_policy: familyPolicy } : {}),
-          ...(settings.modelProfiles ? { profile_reminders: reminders } : {}),
+          ...(behavioralProfile ? { behavioral_profile: behavioralProfile } : {}),
+          ...(profiles.length ? { profile_reminders: reminders } : {}),
           warnings: resolution.structuredWarnings,
           errors: combinedErrors,
           issues: combinedIssues,
@@ -720,7 +769,14 @@ function cmdExplain(flags, io) {
       const names = [...featureNames, ...reasoningNames].join(', ') || 'none';
       adapterLines.push(`Model family policy (${familyPolicy.family ?? 'unknown'}): ${names}`);
     }
-    if (settings.modelProfiles) {
+    if (behavioralProfile) {
+      const traitPairs = Object.entries(behavioralProfile.traits).map(([k, v]) => `${k}=${v}`).join(', ');
+      const overridesLabel = behavioralProfile.matched_overrides?.length
+        ? `, overrides=[${behavioralProfile.matched_overrides.join(', ')}]`
+        : '';
+      adapterLines.push(`Behavioral traits (${behavioralProfile.family ?? 'fallback'}${overridesLabel}): ${traitPairs}`);
+    }
+    if (profiles.length) {
       adapterLines.push('Applicable model reminders: ' + (reminders.map(r => r.model + ' (' + r.role + ') ' + r.rule_id).join(', ') || 'none'));
     }
     const capIssues = combinedIssues.filter(i => i.code === 'UNSUPPORTED_CAPABILITY');
@@ -1693,17 +1749,18 @@ function cmdRuleInit(flags, io) {
     return 1;
   }
 
+  const existingRepoCfg = loadRepoConfig(repoPath);
+  if (existingRepoCfg.ambiguous) throw new Error(existingRepoCfg.errors.join('; '));
   const pack = buildStarterTeamPack(packId);
   writePrivateFile(packPath, `${JSON.stringify(pack, null, 2)}\n`);
 
   let configCreated = false;
-  const existingConfigStat = lstatSync(configPath, { throwIfNoEntry: false });
-  if (!existingConfigStat) {
+  const effectiveConfigPath = existingRepoCfg.exists ? existingRepoCfg.source_path : configPath;
+  if (!existingRepoCfg.exists) {
     const starterConfig = {
-      schema_version: 'pathguided-modulator-config/v2',
       disabled_rules: [],
     };
-    writePrivateFile(configPath, `${JSON.stringify(starterConfig, null, 2)}\n`);
+    writePrivateFile(configPath, stringifyYaml(starterConfig));
     configCreated = true;
   }
 
@@ -1716,7 +1773,7 @@ function cmdRuleInit(flags, io) {
           pack_id: pack.pack_id,
           digest: pack.digest,
           pack_path: packPath,
-          config_path: configPath,
+          config_path: effectiveConfigPath,
           pack_overwritten: Boolean(existingPackStat),
           config_created: configCreated,
         },
@@ -1727,9 +1784,9 @@ function cmdRuleInit(flags, io) {
   } else {
     io.stdout(`${existingPackStat ? 'Overwrote' : 'Created'} ${packPath} (pack_id=${pack.pack_id}, digest=${pack.digest})\n`);
     if (configCreated) {
-      io.stdout(`Created ${configPath}\n`);
+      io.stdout(`Created ${effectiveConfigPath}\n`);
     } else {
-      io.stdout(`Kept existing ${configPath}\n`);
+      io.stdout(`Kept existing ${effectiveConfigPath}\n`);
     }
     io.stdout(
       `Review and measure the pack in ${repoPath}. After editing, run rule digest --write and rule validate on ${packPath}.\n` +
@@ -1747,7 +1804,7 @@ function cmdRuleValidate(positionals, flags, seenFlags, io) {
   }
 
   const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
-  const adapter = resolveAdapterCapabilities(flags.adapter, repoPath);
+  const adapter = resolveAdapterCapabilities(flags.adapter, repoPath, undefined, undefined, configEnv(flags));
   const packPath = repoPath ? resolve(repoPath, targetPath) : resolve(targetPath);
 
   const { value: pack } = readJsonFileStrict(packPath, 'Rule pack file');
@@ -2667,7 +2724,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (command === 'init') return await cmdInit(flags, out);
     if (command === 'config') return cmdConfig(rest, flags, out);
     if (command === 'check-spec') return await cmdCheckSpec(rest, flags, out);
-    if (command === 'witness') return await cmdWitness(flags, out);
+    if (command === 'witness') return await cmdWitness(flags, out, configEnv(flags));
     if (command === 'summary') return cmdSessionSummary(flags, out);
     if (command === 'detectors') return cmdDetectors(flags, out);
     if (command === 'transforms') return cmdTransforms(flags, out);

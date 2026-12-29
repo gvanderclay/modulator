@@ -117,7 +117,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rule is retired for "no practical benefit" only when enough tasks were compared. Ten tied tasks used to be enough. With the default margin, tied results now need 73 tasks.
 
 ### Fixed
+- The scorecard now counts a `needs-fix` self-review as a miss when the build is accepted or a new review replaces it.
+- Certification rejects a named Go test or subtest when a simple `go test -run` filter excluded it, even if the command passed and the name appears in the test file.
+- The pytest finish refusal now explains when to rerun failed selections and when a full pass is required, even if other tests passed.
+- The scorecard now counts one response when a reviewer reassesses findings and keeps enough blockers to trigger the same triage rule again.
+- Pi now counts passing Node tests when a shell command saves the exit status, shows the end of an external log and exits with the saved status.
+- Pi reviews keep blocking findings that describe a computed return value or a call that never happens. Previously, the absence of the quoted text in the file could turn a rejection into a pass.
+- When edits to different files fail in one batch, `modulator summary` now counts a successful retry of the edit that triggered the delivered reminder.
+- `modulator summary` now counts a successful retry when cooldown hides a second edit mismatch on the same file. The original reminder keeps its deadline.
+- Native edit reminders keep their original deadline when a cooldown or session limit suppresses a repeat. A later edit now counts from the last delivered reminder.
+- Batch reminders keep their original response deadline when a cooldown or session limit suppresses a repeat. The delivered reminder now gets credit for a later batch or records a miss.
+- When a rule triggers again after its deadline, an unknown response to the previous reminder stays unknown. It no longer counts as a miss.
+- Reviews now credit a caller read to the original reminder. Intervening searches no longer reset its deadline or cause an extra miss when the review finishes.
+- Pi now asks for affected tests again when a shell command rewrites a previously edited source file. A passing test after the rewrite counts even in the same command.
 - Pi certification now requires a passing check after the last file edit it detects in a shell command, even when the edit and check share one command.
+- In Pi, certification and build completion now wait for earlier checks in the same batch. A passing test no longer needs to be repeated just because it ran alongside the request.
 - The scorecard now averages response times only for delivered actions. For a finish refusal, it counts turns from the refusal even when the original reminder was suppressed.
 - The pytest finish check now rejects filtered runs such as `PYTEST_ADDOPTS="-k fast" pytest`, just as it rejects `pytest -k fast`.
 - `modulator summary` no longer counts a successful call in the same batch as a later fix for a failed edit or missing path.

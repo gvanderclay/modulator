@@ -35,6 +35,7 @@ import {
   isPathOutsideCheckout,
 } from '../src/adapters/pi/index.mjs';
 import { checkJson, computeElixirInputDigest, computeTsInputDigest } from '../src/adapters/pi/observations.mjs';
+import { DEFAULT_FOLLOWUP_REVIEW_TIMEOUT_MS, DEFAULT_REVIEW_TIMEOUT_MS } from '../src/adapters/pi/isolated-review.mjs';
 import { captureObservationsForEvent as captureDshObservations } from '../src/adapters/dsh/observations.mjs';
 import { captureObservationsForEvent as captureOpenCodeObservations } from '../src/adapters/opencode/observations.mjs';
 import { createStackSession } from '../src/adapters/stack-session.mjs';
@@ -266,14 +267,20 @@ test('isolated reviewer reads satisfy the caller reminder only outside the diff'
   const registry = createDefaultRegistry();
   const { pack } = loadBundledPacks({ includeUniversal: true, stacks: [], registry }).packs[0];
   const rules = pack.rules.filter(rule => rule.expect?.detector === 'read_outside_diff');
-  for (const [folder, path, expected] of [
+  for (const [folder, path, expected, turns = 1] of [
     ['.', 'src/caller.mjs', 'within_window'],
     ['.', 'src/app.mjs', 'incomplete'],
     ['.', 'src/new.mjs', 'incomplete'],
     ['src', 'caller.mjs', 'within_window'],
     ['src', 'app.mjs', 'incomplete'],
     ['src', 'new.mjs', 'incomplete'],
+    ['.', 'src/caller.mjs', 'within_window', 10],
+    ['.', 'src/caller.mjs', 'late_pass', 11],
   ]) {
+    await t.test(`${path} (turn +${turns})`, () => checkRead(folder, path, expected, turns));
+  }
+
+  async function checkRead(folder, path, expected, turns) {
     const cwd = join(repoDir, folder);
     const adapter = createPiAdapter({ cwd, scratchDir, registry });
     const engine = createEngine({
@@ -284,19 +291,30 @@ test('isolated reviewer reads satisfy the caller reminder only outside the diff'
     controller.attachToPi(rt.pi);
     await rt.emit('session_start');
     await rt.emit('turn_start');
-    for (const pattern of ['greet', 'world']) {
-      await rt.invokeTool({
-        toolCallId: pattern, toolName: 'grep', input: { pattern },
-        execute: () => ({ text: 'src/caller.mjs' }),
-      });
-    }
+    const search = pattern => rt.invokeTool({
+      toolCallId: pattern, toolName: 'grep', input: { pattern },
+      execute: () => ({ text: 'src/caller.mjs' }),
+    });
+    await search('greet');
+    await search('world');
     await rt.emit('turn_start');
+    if (turns > 1) await search('app');
+    for (let i = 1; i < turns; i++) await rt.emit('turn_start');
     await rt.invokeTool({
       toolCallId: 'read', toolName: 'read', input: { path },
       execute: () => ({ text: readFileSync(join(cwd, path), 'utf8') }),
     });
     const reminder = engine.getRecords().find(r => r.delivery.status === 'delivered');
     assert.equal(reminder.response.status, expected, path);
+    if (turns === 1) return;
+
+    assert.equal((await controller.onFinishAttempt({}, rt.ctx)).accepted, true);
+    const [delivered, ...later] = engine.getRecords();
+    assert.equal(delivered.response.status, expected);
+    assert.equal(delivered.response.turns_after_delivery, turns);
+    assert.equal(delivered.response.deadline_turn, delivered.opportunity.turn + 10);
+    assert.deepEqual(later.map(r => r.decision.suppression_reason), ['session_limit', 'session_limit']);
+    assert.deepEqual(later.map(r => r.response.status), ['none', 'none']);
   }
 });
 
@@ -2105,6 +2123,72 @@ test('Snapshots and review copies leave out nested checkouts and ignored files',
   checkCopy(true);
 });
 
+// node --test --test-name-pattern='Pi affected tests' test/pi-adapter.test.mjs
+{
+  const path = 'src/limit.ts';
+  const check = 'node --test src/limit.test.ts';
+  const checked = 'export const limit = 2';
+  const updated = 'export const limit = 3';
+  const rewrite = `echo '${updated}' > ${path}`;
+  for (const [scenario, commands, accepted, content = updated] of [
+    ['require a rerun after a direct edit', [], false],
+    ['require a rerun after a shell rewrite', [rewrite], false],
+    ['ignore a check before the last rewrite', [`${check} && ${rewrite}`], false],
+    ['still require the affected file after another test passes', [rewrite, 'node --test src/other.test.ts'], false],
+    ['ignore a masked check after a rewrite', [`${rewrite} && ${check} || true`], false],
+    ['keep a pass after a comment-only rewrite', [`echo '// note' >> ${path}`], true, checked + '\n// note'],
+    ['accept a check chained after a rewrite', [`${rewrite} && ${check}`], true],
+    ['accept a separate rerun after a rewrite', [rewrite, check], true],
+  ]) {
+    test(`Pi affected tests ${scenario}`, async t => {
+      const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo({
+        [path]: 'export const limit = 1\n',
+        'src/other.test.ts': "import { greet } from './app.mjs';\nif (!greet('Sam')) throw Error();\n",
+        'src/limit.test.ts': "import { limit } from './limit.ts';\nif (limit < 1) throw Error();\n",
+      });
+      t.after(cleanup);
+      const adapter = createPiAdapter({ cwd, scratchDir, allowReviewCalls: false });
+      const controller = createPiHookController({ adapter, engine: createStatefulMockEngine({}), cwd, role: 'build' });
+      await controller.onSessionStart();
+      const shell = command => controller.onToolResult({ toolName: 'bash', input: { command }, exitCode: 0 });
+      const edit = () => controller.onToolResult({ toolName: 'edit', input: { path } });
+
+      writeFileSync(join(cwd, path), checked + '\n');
+      await edit();
+      await shell(check);
+      writeFileSync(join(cwd, path), content + '\n');
+      if (!commands.length) await edit();
+      for (const command of commands) await shell(command);
+
+      const finish = await controller.onFinishAttempt();
+      assert.equal(finish.accepted, accepted, finish.reason);
+      if (!accepted) assert.equal(finish.hold, 'verify');
+    });
+  }
+}
+
+// node --test --test-name-pattern='Pi affected tests credit' test/pi-adapter.test.mjs
+test('Pi affected tests credit a logged Node suite that returns its saved status', async t => {
+  if (!/^\/[\w./-]*$/.test(tmpdir()) || tmpdir().split('/').includes('..')) {
+    return t.skip('The shell example needs a literal, unquoted absolute POSIX path');
+  }
+  const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo({
+    'src/app.test.mjs': "import { greet } from './app.mjs';\nif (!greet('Jo')) throw Error();\n",
+  });
+  t.after(cleanup);
+  const adapter = createPiAdapter({ cwd, scratchDir, allowReviewCalls: false });
+  const controller = createPiHookController({ adapter, engine: createStatefulMockEngine({}), cwd, role: 'build' });
+  await controller.onSessionStart();
+  writeFileSync(join(cwd, 'src/app.mjs'), 'export function greet(name) { return "Hi " + name; }\n');
+  await controller.onToolResult({ toolName: 'edit', input: { path: 'src/app.mjs' } });
+  const log = join(scratchDir, 'suite.log');
+  writeFileSync(log, 'ok 1 - greet\n');
+  const command = `cd ${cwd} && npm_config_offline=true node --test > ${log} 2>&1; rc=$?; tail -10 ${log}; exit "$rc"`;
+  await controller.onToolResult({ toolName: 'bash', input: { command }, exitCode: 0 });
+  const finish = await controller.onFinishAttempt();
+  assert.equal(finish.accepted, true, finish.reason);
+});
+
 // node --test --test-name-pattern='Pi certification evidence follows shell' test/pi-adapter.test.mjs
 test('Pi certification evidence follows shell edits even when the same command includes a check', async t => {
   const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
@@ -2862,6 +2946,33 @@ test('Deferred notes charge actual bytes on delivery and fail on rejection, canc
   assert.equal(latest().injected_bytes, 0);
   await controller.handleCommand('active');
   assert.equal(await controller.onToolResult({ toolName: 'read', toolCallId: 'disabled' }), undefined);
+});
+
+test('Grounded review can approve only an unchanged build on an enabled host without reviewer errors', async t => {
+  const { repoDir: cwd, scratchDir, cleanup } = makeTempGitRepo();
+  t.after(cleanup);
+  async function review({ disabledRules = [], adapter_id = 'pi', error, change } = {}) {
+    const adapter = createPiAdapter({
+      cwd, scratchDir, adapter_id,
+      reviewRunner: async () => {
+        change?.();
+        return {
+          verdict: 'needs-fix', error,
+          findings: [{ severity: 'blocking', path: 'src/absent.mjs', summary: 'Bad return value' }],
+        };
+      },
+    });
+    const controller = createPiHookController({ adapter, engine: reviewEngine(), role: 'build', disabledRules });
+    await controller.onSessionStart({ model: 'openrouter-mistral-contributor/mistralai/mistral-5-nano' });
+    return controller.onFinishAttempt();
+  }
+  assert.equal((await review()).accepted, true);
+  assert.equal((await review({ disabledRules: ['fagan-grounded-review'] })).reviewResult.verdict, 'needs-fix');
+  assert.equal((await review({ adapter_id: 'hermes' })).reviewResult.verdict, 'needs-fix');
+  assert.equal((await review({ error: 'Incomplete review' })).accepted, false);
+  const stale = await review({ change: () => writeFileSync(join(cwd, 'src/app.mjs'), 'export const late = true;') });
+  assert.equal(stale.accepted, false);
+  assert.match(stale.reason, /revision changed/);
 });
 
 // node --test --test-name-pattern='Refused or stale' test/pi-adapter.test.mjs
@@ -5414,4 +5525,70 @@ test('user_steer separates mid-session reminders from tool_result, respects sile
   await rt.emit('turn_end');
   assert.equal(steered.length, 2, 'silent mode never steers');
   assert.deepEqual(activityAfterSteers, [1, 2]);
+});
+
+// node --test --test-name-pattern='runIsolatedReview applies default per-review' test/pi-adapter.test.mjs
+test('runIsolatedReview applies default per-review time budgets for initial and follow-up reviews', async (t) => {
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), 'review-timeout-defaults-')));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const cwd = join(outer, 'repo');
+  const scratchDir = join(outer, 'scratch');
+  mkdirSync(cwd, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd });
+  writeFileSync(join(cwd, 'a.mjs'), 'export const a = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd });
+
+  const observed = [];
+  const runPass = (extra = {}) => runIsolatedReview({
+    cwd,
+    scratchDir,
+    parentSessionId: 'sess-budget',
+    model: 'deepseek/deepseek-flash',
+    maxReviewPasses: 3,
+    reviewRunner: async (req) => {
+      observed.push({ followUp: req.followUp, maxElapsedMs: req.maxElapsedMs });
+      return { verdict: 'pass', findings: [] };
+    },
+    ...extra,
+  });
+
+  // Pass 0 and Pass 1+ default to null (unbounded wall-clock, governed by subsession liveness watchdog).
+  const initial = await runPass({ currentReviewPasses: 0 });
+  assert.equal(initial.ok, true);
+  assert.equal(observed[0].followUp, false);
+  assert.equal(observed[0].maxElapsedMs, DEFAULT_REVIEW_TIMEOUT_MS);
+  assert.equal(DEFAULT_REVIEW_TIMEOUT_MS, null);
+
+  const followUp = await runPass({ currentReviewPasses: 1 });
+  assert.equal(followUp.ok, true);
+  assert.equal(observed[1].followUp, true);
+  assert.equal(observed[1].maxElapsedMs, DEFAULT_FOLLOWUP_REVIEW_TIMEOUT_MS);
+  assert.equal(DEFAULT_FOLLOWUP_REVIEW_TIMEOUT_MS, null);
+
+  // Explicit parent remaining budget still enforces a wall-clock ceiling when configured.
+  const tighter = await runPass({
+    currentReviewPasses: 0,
+    budgetLimits: { max_elapsed_ms: 60_000 },
+    spentMs: 10_000,
+  });
+  assert.equal(tighter.ok, true);
+  assert.ok(observed[2].maxElapsedMs <= 50_000 && observed[2].maxElapsedMs > 0);
+
+  // Explicit reviewTimeoutMs enforces a caller-supplied wall-clock ceiling.
+  const explicit = await runPass({ currentReviewPasses: 1, reviewTimeoutMs: 25_000 });
+  assert.equal(explicit.ok, true);
+  assert.equal(observed[3].maxElapsedMs, 25_000);
+
+  const long = await runPass({
+    budgetLimits: { max_elapsed_ms: 30 * 86_400_000 },
+    reviewRunner: async ({ maxElapsedMs }) => {
+      assert.ok(maxElapsedMs > 2 ** 31);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return { verdict: 'pass', findings: [] };
+    },
+  });
+  assert.equal(long.ok, true, long.failure_reason);
 });

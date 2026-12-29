@@ -7,8 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import vm from 'node:vm';
-import { resolveInsideCheckout } from './observations.mjs';
-import { normalizeTestFileArg, npxCommandIndex, parseShellCommand, pytestInvocation } from '../../shell-command.mjs';
+import { checkoutRoot, isPathOutsideCheckout, resolveInsideCheckout } from './observations.mjs';
+import { normalizeTestFileArg, npxCommandIndex, parseShellCommand, pytestInvocation, pythonToolInvocation, splitShellCommand } from '../../shell-command.mjs';
 import { isTestFilePath } from '../../habit-guards.mjs';
 
 const SKIP_DIRS = new Set([
@@ -17,6 +17,10 @@ const SKIP_DIRS = new Set([
 ]);
 const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx']);
 const SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.ex', '.py', '.go', '.rs']);
+// Match one default, namespace or named clause. Searching across statements
+// can attach a package's bindings to the next relative module.
+const LOCAL_FROM =
+  /^[ \t]*(?:import|export)\s+((?:type\s+)?(?:[\p{ID_Continue}$]+\s*,\s*)?(?:[\p{ID_Continue}$]+|\*(?:\s+as\s+[\p{ID_Continue}$]+)?|\{[^{}]*\}))\s+from\s+['"](\.[^'"]+)['"]/gmu;
 const MAX_SCAN_FILES = 360;
 const MAX_FILE_BYTES = 256 * 1024;
 
@@ -203,7 +207,13 @@ function testInvocation(tokens) {
     if (/^(?:test\b|vitest$|jest$|mocha$)/.test(args[script])) return { args: args.slice(script + 1), tool: args[script] };
   }
   if (['deno', 'mix', 'cargo', 'go'].includes(tool) && args[0] === 'test') return { args: args.slice(1) };
-  return pytestInvocation(words);
+  const pytest = pytestInvocation(words);
+  if (pytest) return pytest;
+  const unittest = pythonToolInvocation(words, 'unittest', { moduleOnly: true });
+  if (unittest && !unittest.args.some(arg => /^(?:--help|-[vqfcb]*h.*)$/.test(arg))) {
+    return { args: unittest.args, tool: 'unittest' };
+  }
+  return null;
 }
 
 const TEST_FILTER = /^(?:--test-name-pattern|--test-skip-pattern|--test-shard|--test-only|--testNamePattern|-t|-k|--only|--grep)(?:=|$)/;
@@ -212,12 +222,40 @@ const NODE_VALUE_OPTIONS = new Set([
   '--test-reporter', '--test-reporter-destination', '--test-timeout', '--test-concurrency',
 ]);
 const VITEST_VALUE_OPTIONS = new Set(['-c', '--config', '--reporter', '--maxWorkers', '--environment']);
-const TEST_PATH = /^([^-].*?(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.exs|_test\.py|_test\.go))(?:::.+|:\d+)?$/;
+const TEST_PATH = /^(?!-)((?:.*\/)?test_[^/]+\.py|.+?(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.exs|_test\.py|_test\.go))(?:::.+|:\d+)?$/;
 
-export function classifyVerifiedTestsFromCommand(command) {
+// A successful tail says nothing about the runner. Only unwrap a fixed sequence
+// that saves the runner's status immediately and exits with that same value.
+function loggedNodeTest(command, cwd) {
+  if (!cwd || !command || command.length > 4096 || !command.includes('=$?') || /[^\x20-\x7e]/.test(command)) return null;
+  const list = splitShellCommand(command);
+  if (!list || list.nested) return null;
+  const parts = list.commands;
+  if (parts.length === 5 && parts[0].operator === '&&' && /^cd \/[\w./-]+$/.test(parts[0].text) &&
+      parts[0].text === `cd ${cwd}`) parts.shift();
+  if (parts.length !== 4 || parts.slice(0, 3).some(part => part.operator !== ';') || parts[3].operator) return null;
+
+  const [run, save, display, finish] = parts.map(part => part.text);
+  const status = /^(rc|code|exit_code|test_status)=\$\?$/.exec(save)?.[1];
+  if (!status || (finish !== `exit $${status}` && finish !== `exit "$${status}"`)) return null;
+  const match = /^((?:npm_config_offline=true )?node --test(?: [\w.][\w./-]*)*) > (\/[\w./-]+) 2>&1$/.exec(run);
+  if (!match) return null;
+  const [, runner, log] = match;
+  if (log.split('/').includes('..') || /^tail -(?:n )?\d+ (.+)$/.exec(display)?.[1] !== log) return null;
+  try {
+    const file = lstatSync(log);
+    if (!file.isFile() || file.nlink !== 1 || !isPathOutsideCheckout(log, checkoutRoot(cwd))) return null;
+  } catch {
+    return null;
+  }
+  return parseShellCommand(runner);
+}
+
+export function classifyVerifiedTestsFromCommand(command, cwd) {
   const testPaths = new Set();
   let isTestRun = false;
-  for (const { tokens, masked, expands, dynamicPath } of parseShellCommand(command)?.segments ?? []) {
+  const parsed = parseShellCommand(command) ?? loggedNodeTest(command, cwd);
+  for (const { tokens, masked, expands, dynamicPath } of parsed?.segments ?? []) {
     if (masked || expands || dynamicPath) continue;
     const run = testInvocation(tokens);
     if (!run) continue;
@@ -225,7 +263,9 @@ export function classifyVerifiedTestsFromCommand(command) {
     const { args, tool } = run;
     const node = tool === 'node';
     const vitest = tool === 'vitest';
-    let scoped = false;
+    // Unittest also accepts dotted names and discovery filters that are not file paths.
+    let scoped = tool === 'unittest' && args.some(arg =>
+      !/^(?:discover|-[vqfcb]+|--(?:verbose|quiet|failfast|catch|buffer|locals))$/.test(arg));
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (TEST_FILTER.test(arg)) {
@@ -249,6 +289,14 @@ export function classifyVerifiedTestsFromCommand(command) {
   return { isTestRun, isFullSuite: false, testPaths: [...testPaths] };
 }
 
+export function sourceChangedSinceCheck(cwd, rel, previous) {
+  if (!SOURCE_EXTS.has(extname(rel).toLowerCase()) || isTestFilePath(rel)) return false;
+  const current = readBounded(cwd, rel);
+  if (current == null || current === previous) return false;
+  return previous === undefined || !/\.[cm]?[jt]sx?$/i.test(rel) ||
+    normalizeExecutableJs(current) !== normalizeExecutableJs(previous);
+}
+
 export function evaluateRothermelVerifyGate({
   cwd,
   editedSinceCheck,
@@ -258,19 +306,9 @@ export function evaluateRothermelVerifyGate({
 }) {
   if (!cwd) return null;
 
-  const uncheckedSemantic = [];
-  for (const rel of [...editedSinceCheck].sort()) {
-    if (!SOURCE_EXTS.has(extname(rel).toLowerCase()) || isTestFilePath(rel)) continue;
-    const cur = readBounded(cwd, rel);
-    if (cur == null) continue;
-    const prev = lastCheckedContent.get(rel);
-    const isJs = /\.[cm]?[jt]sx?$/i.test(rel);
-    if (prev === undefined) {
-      uncheckedSemantic.push(rel);
-    } else if (isJs ? normalizeExecutableJs(cur) !== normalizeExecutableJs(prev) : cur !== prev) {
-      uncheckedSemantic.push(rel);
-    }
-  }
+  const uncheckedSemantic = [...editedSinceCheck]
+    .filter(rel => sourceChangedSinceCheck(cwd, rel, lastCheckedContent.get(rel)))
+    .sort();
 
   const allModifiedNonTest = [...allEditedSources].filter(
     (rel) => SOURCE_EXTS.has(extname(rel).toLowerCase()) && !isTestFilePath(rel),
@@ -295,21 +333,23 @@ export function evaluateRothermelVerifyGate({
   const edges = [];
   for (const [p, src] of jsFiles.entries()) {
     const code = src.replace(/\/\*[\s\S]*?\*\//g, '');
-    for (const m of code.matchAll(/(?:^|\n)[ \t]*(?:import|export)[ \t]+([\s\S]*?)[ \t]+from[ \t]+['"](\.[^'"]+)['"]/g)) {
+    for (const m of code.matchAll(LOCAL_FROM)) {
       const target = resolveRelJs(p, m[2].trim(), fileSet);
       if (!target) continue;
       if (!reverseImporters.has(target)) reverseImporters.set(target, new Set());
       reverseImporters.get(target).add(p);
+      // A declaration file can supply types absent from the JS runtime.
+      // Keep the dependency edge, but check only value bindings.
       const clause = m[1].trim();
+      if (/^type\s+\{/.test(clause)) continue;
       const named = [];
       const bIdx = clause.indexOf('{');
       if (!clause.startsWith('*') && bIdx >= 0) {
         const cIdx = clause.indexOf('}', bIdx);
         const inside = cIdx >= 0 ? clause.slice(bIdx + 1, cIdx) : '';
         for (const part of inside.split(',').map((x) => x.trim()).filter(Boolean)) {
-          const clean = part.replace(/^type\s+/, '');
-          const [orig] = clean.split(/\s+as\s+/).map((x) => x.trim());
-          if (orig && orig !== 'default') named.push(orig);
+          const [orig] = part.split(/\s+as\s+/).map((x) => x.trim());
+          if (orig && orig !== 'default' && !/^type\s/.test(orig)) named.push(orig);
         }
       }
       edges.push({ fromFile: p, target, named });

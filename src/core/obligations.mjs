@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson, commandMatch, validateRecord } from '../contracts/index.mjs';
+import { gitPath } from '../detectors/helpers.mjs';
 import { exitCodeProves } from '../shell-command.mjs';
 import {
   boundedId,
@@ -61,6 +62,14 @@ function updateLinkedRecords(obligation, recordStore, saveRecord, mutator) {
   }
 }
 
+// edit_succeeded checks one file, even when the reminder cooldown covers the whole rule.
+export function editMismatchKey(rule, event) {
+  if (rule.if_ignored || !event.path) return null;
+  if (rule.when.detector !== 'edit_did_not_match' || rule.expect.detector !== 'edit_succeeded') return null;
+  const target = gitPath(event);
+  return target ? `${rule.id} ${target}` : null;
+}
+
 /**
  * Open or reset an obligation whenever its rule trigger matches — even if cooldown,
  * session limit, or a message cap suppresses the `tell`.
@@ -84,7 +93,9 @@ export function armOrResetObligation({
   if (!rule.expect) return null;
 
   const excerptSha = event.observations?.file_excerpts?.find((file) => file.path === event.path)?.content_sha256;
-  const key = detectorOrigin?.check ? `${rule.id} ${detectorOrigin.check}` : rule.id;
+  const key = detectorOrigin?.check
+    ? `${rule.id} ${detectorOrigin.check}`
+    : editMismatchKey(rule, event) ?? rule.id;
   const prev = obligationsMap.get(key);
   if (prev) {
     // Remember any prior revision hash so stale test results from before this edit cannot pass.
@@ -101,11 +112,10 @@ export function armOrResetObligation({
     // If the previous obligation was still unresolved, close its records without counting as pass.
     if (!prev.cleared) {
       updateLinkedRecords(prev, recordStore, saveRecord, (rec) => {
-        const interrupted = hasInterruptingReason(rec.trace);
-        if (!interrupted && prev.deadlineTurn !== null && event.turn > prev.deadlineTurn) {
-          rec.response.status = 'miss';
-        } else if (rec.response.status !== 'unknown') {
-          rec.response.status = 'incomplete';
+        if (rec.response.status !== 'unknown') {
+          const expired = prev.deadlineTurn !== null && event.turn > prev.deadlineTurn;
+          const missed = expired || (prev.sawNeedsFix && !prev.sawUnmeasured);
+          rec.response.status = missed && !hasInterruptingReason(rec.trace) ? 'miss' : 'incomplete';
         }
         rec.response.cleared_finish_gate = false;
         rec.response.detail = `Superseded by newer matching trigger at turn ${event.turn} (seq ${event.seq}).`;
@@ -153,6 +163,7 @@ export function armOrResetObligation({
     cleared: false,
     clearedAtTurn: null,
     clearedStatus: null,
+    sawNeedsFix: false,
     sawUnknown: false,
     sawUnmeasured: false,
   };
@@ -435,6 +446,8 @@ export function evaluateObligationsForEvent({
     }
 
     if (outcome.unknown) {
+      // A builder can finish again without reporting another review verdict.
+      if (obl.sawNeedsFix && event.role === 'build' && !event.review_result && event.finish_kind !== 'review_verdict') continue;
       obl.sawUnknown = true;
       updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
         rec.response.status = 'unknown';
@@ -454,6 +467,11 @@ export function evaluateObligationsForEvent({
         if (outcome.detail) rec.response.detail = outcome.detail;
       });
       continue;
+    }
+
+    if (Object.hasOwn(rule.do, 'review') && expect.detector === 'findings_resolved' &&
+        event.review_result?.verdict === 'needs-fix') {
+      obl.sawNeedsFix = true;
     }
 
     // The deadline turn itself is still inside the window.

@@ -3,7 +3,26 @@
 // controls automatically for the model families where they cleared paired validation,
 // without forcing them onto families where they do not help or regress, and with zero
 // user configuration.
-import { modelFamily } from './model-family.mjs';
+import {
+  DEFAULT_BEHAVIORAL_PROFILES,
+  DEFAULT_MODEL_BEHAVIORAL_OVERRIDES,
+  FALLBACK_BEHAVIORAL_PROFILE,
+  getCustomBehavioralOverrides,
+  modelFamily,
+  resolveBehavioralProfile,
+  setCustomBehavioralOverrides,
+  validateBehavioralProfileBundle,
+} from '../contracts/model-id.mjs';
+
+export {
+  DEFAULT_BEHAVIORAL_PROFILES,
+  DEFAULT_MODEL_BEHAVIORAL_OVERRIDES,
+  FALLBACK_BEHAVIORAL_PROFILE,
+  getCustomBehavioralOverrides,
+  resolveBehavioralProfile,
+  setCustomBehavioralOverrides,
+  validateBehavioralProfileBundle,
+};
 
 export const THINKING_LEVELS = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const WORKLOADS = Object.freeze(['build', 'review', 'witness', 'second_look', 'repair']);
@@ -91,10 +110,10 @@ export const DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
   {
     id: 'deepseek-flash-review',
     families: ['DeepSeek'],
-    modelPattern: /(?:^|\/)deepseek-(?:flash|v4\.1-flash(?:-1214)?)$/i,
-    workloads: ['review'],
+    modelPattern: /(?:^|\/)deepseek-(?:flash|v4\.1-flash(?:-\d+(?:-fast)?)?)$/i,
+    workloads: ['review', 'second_look', 'witness'],
     target: 'low',
-    summary: 'Use low reasoning for DeepSeek Flash reviews, including follow-ups.',
+    summary: 'Use low reasoning for DeepSeek Flash reviews, second-look checks, and witness searches.',
     evidence: 'PR #448 (18/18 at low vs 2/18 at none). On the same patch, direct Flash finished in 452s at low and 641s at high. Each review surfaced three reproducible issues, with one in common.',
   },
   {
@@ -110,9 +129,9 @@ export const DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
     id: 'hy4.1-flash-review',
     families: ['Hy'],
     modelPattern: /(?:^|\/)hy4\.1-flash$/i,
-    workloads: ['review'],
+    workloads: ['review', 'second_look', 'witness'],
     target: 'low',
-    summary: 'Use low reasoning for HY4.1 Flash reviews independently of the build floor.',
+    summary: 'Use low reasoning for HY4.1 Flash reviews, second-look checks, and witness searches independently of the build floor.',
     evidence: 'PR #448 (18/18 at low vs 3/18 at none). On a matched patch, low found a quadratic scan that high approved.',
   },
   {

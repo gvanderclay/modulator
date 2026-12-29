@@ -18,6 +18,7 @@ import {
   SCHEMA_VERSIONS,
   validateAdapterCapabilities,
 } from '../../contracts/index.mjs';
+import { isGuardEnabled } from '../../config/builtin-guards.mjs';
 import { countLines } from '../../detectors/helpers.mjs';
 import {
   formatReviewFindingsForBuilder,
@@ -214,13 +215,28 @@ function holdsAttachedSpec(spec, absPath) {
   }
 }
 
+// Pi expands relative paths from the session directory. Compare that resolved
+// target literally so checking the workbench cannot change what the tool opens.
+function holdsActiveWorkbench(workbenchDir, cwd, { ok, absPath }) {
+  if (ok || !absPath) return false;
+  const wb = typeof workbenchDir === 'function' ? workbenchDir() : workbenchDir;
+  if (typeof wb !== 'string' || !wb.trim()) return false;
+  try {
+    if (!lstatSync(wb).isDirectory() || !isPathOutsideCheckout(wb, checkoutRoot(cwd))) return false;
+    return resolveInsideCheckout(wb, absPath, { literal: true }).ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Built-in adapter safety check for direct and transformed tool inputs.
  * `storedOutputs` holds the real paths of output files the session may read outside the checkout.
  * `attachedSpec` is the spec it may read there: its `realPath` and `markdown` when it was attached.
+ * `workbenchDir` is the optional external workbench directory (or getter) where native file tools may operate.
  */
 export function defaultSafetyApprovalCheck({
-  tool, input, cwd, enforceCheckoutBoundary = true, checkoutBoundary = null, storedOutputs = null, attachedSpec = null,
+  tool, input, cwd, enforceCheckoutBoundary = true, checkoutBoundary = null, storedOutputs = null, attachedSpec = null, workbenchDir = null,
 }) {
   if (!isPlainObject(input)) {
     return { approved: false, reason: 'Tool input must be a plain object' };
@@ -235,9 +251,10 @@ export function defaultSafetyApprovalCheck({
     const rawPath = typeof input.path === 'string' ? input.path : typeof input.file === 'string' ? input.file : null;
     if (rawPath) {
       const check = resolveInsideCheckout(cwd, rawPath);
+      const inWorkbench = holdsActiveWorkbench(workbenchDir, cwd, check);
       const readable = tool === 'read' &&
         (storedOutputs?.has(check.absPath) || holdsAttachedSpec(attachedSpec, check.absPath));
-      if (!check.ok && !readable) {
+      if (!check.ok && !inWorkbench && !readable) {
         const specChanged = tool === 'read' && check.absPath && check.absPath === attachedSpec?.realPath;
         return {
           approved: false,
@@ -316,7 +333,7 @@ export function createPiAdapter(options = {}) {
   const preferWorktree = options.preferWorktree !== false;
   const customApprovalCheck = typeof options.approvalCheck === 'function' ? options.approvalCheck : null;
   const reviewRunner = typeof options.reviewRunner === 'function' ? options.reviewRunner : null;
-  const reviewTimeoutMs = options.reviewTimeoutMs ?? null;
+  const reviewTimeoutMs = options.reviewTimeoutMs;
 
   let mode = RUN_MODE_SET.has(options.mode) ? options.mode : 'active';
   let allowReviewCalls = options.allowReviewCalls !== false;
@@ -347,6 +364,7 @@ export function createPiAdapter(options = {}) {
   const storedOutputs = options.storedOutputs ?? new Map();
   // A function, because the user can attach, replace or clear the spec at any time.
   const attachedSpec = options.attachedSpec ?? (() => null);
+  let workbenchDir = options.workbenchDir ?? null;
   let lastEffects = null;
 
   function ensureSessionState(sessionId) {
@@ -381,8 +399,9 @@ export function createPiAdapter(options = {}) {
   // Storing one would give the model a reference instead of the text.
   function isRequestedText(event, cwd) {
     if (event.tool !== 'read') return event.tool === 'modulator_review_diff';
-    const { absPath } = resolveInsideCheckout(cwd, event.path);
-    return storedOutputsFor(event.session_id).has(absPath) || holdsAttachedSpec(attachedSpec(), absPath);
+    const check = resolveInsideCheckout(cwd, event.path);
+    return holdsActiveWorkbench(workbenchDir, cwd, check) ||
+      storedOutputsFor(event.session_id).has(check.absPath) || holdsAttachedSpec(attachedSpec(), check.absPath);
   }
 
   async function runApprovalCheck({ tool, input, originalInput = null, isTransformed = false, transform = null, event = null }) {
@@ -390,7 +409,7 @@ export function createPiAdapter(options = {}) {
     const { cwd } = sessionState;
     const builtIn = defaultSafetyApprovalCheck({
       tool, input, cwd, enforceCheckoutBoundary, checkoutBoundary,
-      storedOutputs: storedOutputsFor(event?.session_id), attachedSpec: attachedSpec(),
+      storedOutputs: storedOutputsFor(event?.session_id), attachedSpec: attachedSpec(), workbenchDir,
     });
     let result = builtIn;
     if (builtIn.approved && customApprovalCheck) {
@@ -1025,6 +1044,11 @@ export function createPiAdapter(options = {}) {
 
         const reviewBrief = event.observations?.facts?.review_brief ?? null;
         const prompt = reviewPrompt(action.message, reviewBrief);
+        const faganActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('fagan-grounded-review', {
+            model: event.model ?? sessionState.model,
+            disabledRules: [...(options.disabledRules ?? []), ...(ctx.disabledRules ?? [])],
+          });
         let reviewRes;
         try {
           reviewRes = await runIsolatedReview({
@@ -1035,10 +1059,12 @@ export function createPiAdapter(options = {}) {
             reviewDepth: sessionState.reviewDepth,
             maxReviewDepth: budgets.retries.max_review_depth,
             currentReviewPasses: sessionState.reviewPasses,
+            hasPriorReview: options.hasPriorReview,
             maxReviewPasses: budgets.retries.max_review_passes_per_session,
             allowReviewCalls,
             prompt,
             reviewBrief,
+            priorFindings: ctx.priorReviewFindings ?? [],
             baseSha: event.observations?.git?.review_base_sha ?? null,
             budgetLimits: budgets.parent_task_limits,
             spentMs: sessionState.spentMs,
@@ -1049,6 +1075,7 @@ export function createPiAdapter(options = {}) {
             clock,
             reviewRunner,
             createWorkspace: options.createReviewWorkspace,
+            groundFindings: faganActive,
           });
         } finally {
           sessionState.activeReviewControllers.delete(reviewController);
@@ -1063,18 +1090,22 @@ export function createPiAdapter(options = {}) {
           sessionState.reviewPasses += 1;
         }
 
+        const effectiveReviewResult = reviewRes.review_result;
         const hasBlockingFindings =
-          reviewRes.review_result?.verdict === 'needs-fix' ||
-          (Array.isArray(reviewRes.review_result?.findings) &&
-            reviewRes.review_result.findings.some((f) => f.severity === 'blocking'));
+          effectiveReviewResult?.verdict === 'needs-fix' ||
+          (Array.isArray(effectiveReviewResult?.findings) &&
+            effectiveReviewResult.findings.some((f) => f.severity === 'blocking'));
 
         ctx.reviewOutcome = {
           ...reviewRes,
           needsRepair:
             !reviewRes.ok ||
-            reviewRes.review_result?.verdict !== 'pass' ||
+            effectiveReviewResult?.verdict !== 'pass' ||
             hasBlockingFindings,
-          repairPrompt: formatReviewFindingsForBuilder(reviewRes.review_result, { cwd }),
+          repairPrompt: formatReviewFindingsForBuilder(effectiveReviewResult, {
+            cwd,
+            omitSuggestedCorrection: faganActive,
+          }),
         };
 
         if (reviewRes.delivered) {
@@ -1135,6 +1166,10 @@ export function createPiAdapter(options = {}) {
 
     setAllowReviewCalls(enabled) {
       allowReviewCalls = Boolean(enabled);
+    },
+
+    setWorkbenchDir(value) {
+      workbenchDir = value ?? null;
     },
 
     getStartPrefixSections(sessionId) {

@@ -3,11 +3,13 @@
 // fixed Git query instead of an arbitrary shell. The second look runs in this process too. Only the witness
 // check of dsh and Claude Code still starts `pi`, through `runPiOnce`.
 import { spawn } from 'node:child_process';
+import { limitTo } from './deadline.mjs';
 import { createUsageCounter, openModelRuntime, resolveSessionModel, runInProcessSession } from './in-process-session.mjs';
+import { startSubsessionWatchdog } from './subsession-watchdog.mjs';
 import { clipFindingText, clipText, effectiveReviewVerdict, findingDetails } from './isolated-review.mjs';
 import { isPathOutsideCheckout } from './observations.mjs';
 import { spawnPi, stopPi } from './pi-process.mjs';
-import { REVIEW_AUDIT_GUIDE } from '../../harness/review.mjs';
+import { FOLLOW_UP_AUDIT_GUIDE, formatFollowUpReviewGuidance, INITIAL_REVIEW_BOUNDARY_GUIDE, REVIEW_AUDIT_GUIDE } from '../../harness/review.mjs';
 import {
   SECOND_LOOK_MAX_CHARS, SECOND_LOOK_TIMEOUT_MS, extractInterfaceCone, formatSecondLookMessage, parseSecondLookPicks, specSections,
 } from '../../harness/second-look.mjs';
@@ -22,7 +24,7 @@ export const REVIEW_TOOLS = ['read', 'grep', 'find', 'ls', 'modulator_review_dif
 const DIFF_PART_CHARS = 60_000;
 
 /** Return status and diff from character `offset`, and say how to get the rest. */
-export async function reviewDiff(cwd, offset = 0) {
+export async function reviewDiff(cwd, offset = 0, { includeUntracked = true } = {}) {
   // Count the full text for the continuation notice, keeping only this page.
   let page = '';
   let length = 0;
@@ -48,7 +50,7 @@ export async function reviewDiff(cwd, offset = 0) {
       });
     });
   }
-  await git('status', '--short', '-uall');
+  await git('status', '--short', includeUntracked ? '-uall' : '-uno');
   append('\n');
   await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', '--');
   if (offset > 0 && offset >= length) return `[Nothing at offset ${offset}. The diff has ${length} characters.]`;
@@ -87,21 +89,175 @@ export function mapCompletionFindingsToV2(findings) {
 }
 
 /**
- * Parse JSON that a model wrote. Models quote code in it and escape characters that JSON does not let them escape,
- * such as \` or \d. Such a backslash stays in the text. Any other error throws.
+ * Losslessly repair string literals in JSON that a model wrote:
+ * - strips a leading UTF-8 BOM,
+ * - hex-encodes raw control bytes (0x00-0x1f) inside string literals instead of failing JSON.parse,
+ * - doubles backslashes that start non-JSON escapes such as \` or \d inside string literals.
+ */
+export function sanitizeJsonStringLiterals(rawText) {
+  const text = String(rawText ?? '').replace(/^\uFEFF/, '');
+  let out = '';
+  let inString = false;
+  let hadRawControls = false;
+  let hadInvalidEscapes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const code = text.charCodeAt(i);
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = text[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        hadInvalidEscapes = true;
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += '\\' + next;
+        i += 1;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+        out += text.slice(i, i + 6);
+        i += 5;
+        continue;
+      }
+      out += '\\\\';
+      hadInvalidEscapes = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    if (code >= 0 && code <= 0x1f) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+      hadRawControls = true;
+      continue;
+    }
+    out += ch;
+  }
+  return { text: out, hadRawControls, hadInvalidEscapes };
+}
+
+/**
+ * Parse JSON that a model wrote. Models quote code in it, emit raw control bytes inside string
+ * literals, or escape characters that JSON does not let them escape, such as \` or \d.
+ * Such bytes and backslashes stay in the text. Any structural syntax error still throws.
  */
 export function parseModelJson(text) {
+  const cleaned = String(text ?? '').replace(/^\uFEFF/, '');
   try {
-    return JSON.parse(text);
+    return JSON.parse(cleaned);
   } catch (error) {
-    const repaired = text.replace(/\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\/g, (match) => match === '\\' ? '\\\\' : match);
-    if (repaired === text) throw error;
+    const { text: repaired } = sanitizeJsonStringLiterals(cleaned);
+    if (repaired === cleaned) throw error;
     return JSON.parse(repaired);
   }
 }
 
 /** Some providers leave a draft ending in `</think>` or `</think:id>` before the answer. */
 export const THINKING_PREFIX = /^[\s\S]*<\/think(?::[^>]*)?>/;
+
+function salvageTopLevelJsonObjects(sanitizedText) {
+  const salvaged = [];
+  let arrayDepth = 0;
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  for (let i = 0; i < sanitizedText.length; i += 1) {
+    const ch = sanitizedText[i];
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '[') arrayDepth += 1;
+    if (ch === ']') {
+      arrayDepth -= 1;
+      // A closed array followed by other text can be a draft before the real answer.
+      if (arrayDepth === 0) return sanitizedText.slice(i + 1).trim() ? [] : salvaged;
+    }
+    if (ch === '{') {
+      if (depth === 0 && arrayDepth === 1) start = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        try {
+          salvaged.push(JSON.parse(sanitizedText.slice(start, i + 1)));
+        } catch {
+          // Skip unrecoverable element and continue scanning remaining siblings.
+        }
+        start = -1;
+      }
+    }
+  }
+  return salvaged;
+}
+
+/**
+ * Structured model-JSON decoder for verifiers and study workers.
+ * Strips UTF-8 BOMs, `</think>` prefixes, and fenced code blocks, preserves raw control bytes
+ * inside strings, and salvages completed objects from truncated JSON arrays while always
+ * reporting parse errors explicitly rather than silently returning an empty list.
+ */
+export function parseControlSafeModelJson(rawText) {
+  const text = String(rawText ?? '').trim();
+  const direct = decodeModelAnswer(text);
+  // A quoted closing tag is data. A provider draft can itself start with JSON.
+  if (direct.ok && !direct.salvaged) return direct;
+  const answer = text.replace(/^[\s\S]*?<\/think(?::[^>]*)?>/, '').trim();
+  if (answer === text) return direct;
+  const decoded = decodeModelAnswer(answer);
+  return decoded.ok || !direct.ok ? decoded : direct;
+}
+
+function decodeModelAnswer(body) {
+  // A truncated batch may never reach its closing fence.
+  if (body.startsWith('```')) body = body.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+  const { text: sanitized, hadRawControls, hadInvalidEscapes } = sanitizeJsonStringLiterals(body);
+  try {
+    return {
+      ok: true,
+      value: JSON.parse(sanitized),
+      salvaged: false,
+      hadRawControls,
+      hadInvalidEscapes,
+      parseError: null,
+    };
+  } catch (error) {
+    if (sanitized.startsWith('[')) {
+      const items = salvageTopLevelJsonObjects(sanitized);
+      if (items.length > 0) {
+        return {
+          ok: true,
+          value: items,
+          salvaged: true,
+          hadRawControls,
+          hadInvalidEscapes,
+          parseError: error.message,
+        };
+      }
+    }
+    return {
+      ok: false,
+      value: null,
+      salvaged: false,
+      hadRawControls,
+      hadInvalidEscapes,
+      parseError: error.message,
+    };
+  }
+}
 
 function parseFinalMessage(message) {
   if (message.stopReason !== 'stop' || !Array.isArray(message.content) ||
@@ -175,8 +331,9 @@ export function extraCheckModel(reference, buildThinking = null, { workload = nu
  * Resolves to `{ code, reason, stderr, usage }`, or to `{ launchError }`. Never rejects. The commands
  * that Pi started and left running are stopped when it exits.
  */
-export function runPiOnce(args, { cwd, env, input, signal, onMessage }) {
+export function runPiOnce(args, { cwd, env, input, signal, onMessage, heartbeatPath = null, watchdogLimits, watchdogPollMs }) {
   return new Promise(resolve => {
+    if (signal?.aborted) return resolve({ launchError: 'Pi launch cancelled' });
     let child;
     try {
       child = spawnPi('pi', args, {
@@ -185,18 +342,26 @@ export function runPiOnce(args, { cwd, env, input, signal, onMessage }) {
     } catch (error) {
       return resolve({ launchError: error.message });
     }
+    const guard = startSubsessionWatchdog({
+      signal,
+      limits: watchdogLimits,
+      ...(watchdogPollMs !== undefined ? { pollIntervalMs: watchdogPollMs } : {}),
+      heartbeatPath,
+      cwd,
+    });
     // Pi reads its prompt from stdin. A spec can exceed the argument size limit,
     // and the reviewer cannot read files outside its copy.
     child.stdin.on('error', () => {}); // An early exit is reported on close.
     child.stdin.end(input);
     const abort = () => stopPi(child);
-    signal?.addEventListener('abort', abort, { once: true });
+    guard.signal.addEventListener('abort', abort, { once: true });
     let stderr = '';
     const usage = createUsageCounter();
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', line => {
       let event;
       try { event = JSON.parse(line); } catch { return; }
+      guard.observeEvent(event);
       if (event?.type !== 'message_end') return;
       const msg = event.message;
       if (msg?.role === 'assistant') usage.add(msg);
@@ -205,13 +370,22 @@ export function runPiOnce(args, { cwd, env, input, signal, onMessage }) {
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-500); });
     child.once('error', error => {
-      signal?.removeEventListener('abort', abort);
+      guard.signal.removeEventListener('abort', abort);
+      guard.stop();
       resolve({ launchError: error.message });
     });
     child.once('exit', () => stopPi(child));
     child.once('close', (code, reason) => {
-      signal?.removeEventListener('abort', abort);
-      resolve({ code, reason, stderr: stderr.trim(), usage: usage.total() });
+      guard.signal.removeEventListener('abort', abort);
+      const watchdogVerdict = guard.abortedByWatchdog();
+      guard.stop();
+      const wdText = watchdogVerdict ? `${watchdogVerdict.reason}: ${watchdogVerdict.detail}` : '';
+      resolve({
+        code,
+        reason: watchdogVerdict?.reason ?? reason,
+        stderr: [wdText, stderr.trim()].filter(Boolean).join(' '),
+        usage: usage.total(),
+      });
     });
   });
 }
@@ -221,7 +395,7 @@ export function runPiOnce(args, { cwd, env, input, signal, onMessage }) {
  * session. `host` has `piAgent`, the Pi package of that session, its `modelRegistry` and its
  * `currentModel`. Resolves as `runInProcessSession` does. Never rejects.
  */
-async function runOnHost({ piAgent, modelRegistry, currentModel }, reference, options) {
+async function runOnHost({ piAgent, modelRegistry, currentModel, heartbeatPath = null, watchdogLimits, watchdogPollMs }, reference, options) {
   let runtime;
   try {
     runtime = await openModelRuntime(piAgent, modelRegistry);
@@ -232,7 +406,15 @@ async function runOnHost({ piAgent, modelRegistry, currentModel }, reference, op
     const { thinkingForModel, inputForModel, ...session } = options;
     if (inputForModel) session.input = inputForModel(model);
     if (thinkingForModel) session.thinking = thinkingForModel(model);
-    return await runInProcessSession({ ...session, piAgent, modelRuntime, model });
+    return await runInProcessSession({
+      heartbeatPath,
+      ...(watchdogLimits !== undefined ? { watchdogLimits } : {}),
+      ...(watchdogPollMs !== undefined ? { watchdogPollMs } : {}),
+      ...session,
+      piAgent,
+      modelRuntime,
+      model,
+    });
   } catch (error) {
     return { error: error.message };
   } finally {
@@ -250,7 +432,7 @@ export async function runPiSubsessionReview(params) {
   if (!params.createReviewShell || params.signal?.aborted) return reviewWithRetry(params);
   const shell = await params.createReviewShell(params);
   try {
-    return await reviewWithRetry({ ...params, shell });
+    return await reviewWithRetry({ ...params, shell, omittedLinks: shell.omittedLinks ?? params.omittedLinks });
   } finally {
     shell.stop();
   }
@@ -290,24 +472,23 @@ async function reviewOnce(params) {
     return { verdict: 'failed', findings: [], error: 'Missing builder model' };
   }
   const request = prompt === reviewBrief ? null : prompt;
+  const guidance = formatFollowUpReviewGuidance(params);
   const inputForModel = reviewer => [
-    task
+    !guidance && task
       ? 'Review the changes in this isolated workspace. First read the task below and derive the exact expected behavior, classifications, and edge cases directly from it before reading the diff or builder tests; then use modulator_review_diff for status and diff and inspect files and callers.'
       : 'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
-    task && 'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
-    REVIEW_AUDIT_GUIDE,
+    !guidance && task && 'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
+    guidance ? FOLLOW_UP_AUDIT_GUIDE : REVIEW_AUDIT_GUIDE,
     params.shell && [
-      'Use bash in this disposable copy to verify a consequential requested behavior independently. Derive the expected public result from the request before looking at the tests.',
-      resolveFamilyPolicy(reviewer.provider + '/' + reviewer.id).settings.review_option_probe &&
+      guidance
+        ? 'Use bash in this disposable copy to verify that repaired behaviors work and confirm any suspected remaining defect with a concrete reproduction.'
+        : 'Use bash in this disposable copy to verify a consequential requested behavior independently. Derive the expected public result from the request before looking at the tests.',
+      !guidance && resolveFamilyPolicy(reviewer.provider + '/' + reviewer.id).settings.review_option_probe &&
         'Choose a guarantee that must hold across inputs or configurations. Exercise it with a permitted non-default option that changes how the input is processed. Try an input whose representation changes along that path. Verify that the option took effect and compare the observable results.',
       'Run only a small reproduction or a specific affected test file or case. Never run the full suite, even if requested. Stay in this copy, use installed dependencies, avoid network access, and do not edit project files.',
       'Give the command and observed result. Treat a setup error, unavailable dependency or pre-existing failure as inconclusive. If no focused check is available, state the gap.',
     ].filter(Boolean).join(' '),
-    params.followUp && [
-      'Challenge the assumptions in the tests. For a key requirement, vary one condition the request allows, such as the caller, ordering, or number of concurrent operations. Trace the result through the implementation.',
-      'For each limit the change enforces, trace inputs just below, at, and just above the limit. Check both the reported value and the actual decision against the requirement, even if the test asserts only one.',
-      'Report a defect only if you can show how it violates the requirement.',
-    ].join(' '),
+    guidance || INITIAL_REVIEW_BOUNDARY_GUIDE,
     'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
     params.omittedLinks?.length &&
       `These untracked links lead outside the project or to a missing target, so this copy leaves them out: ${params.omittedLinks.map(path => JSON.stringify(path)).join(', ')}`,
@@ -317,7 +498,7 @@ async function reviewOnce(params) {
   // A parent's Git directory or index would redirect probes to its checkout, and a study
   // variable would make the review a part of the study.
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('PI_MODULATOR_')));
+    .filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('PI_MODULATOR_') && !key.startsWith('MODULATOR_')));
   Object.assign(env, {
     MODULATOR_ROLE: 'review', MODULATOR_MODE: 'active', MODULATOR_REVIEW_DEPTH: String(reviewDepth),
     // It does not read the user config again, because the check that this file is outside the
@@ -336,6 +517,7 @@ async function reviewOnce(params) {
     // Rules the user turned off stay off in the review.
     disabledRules: params.disabledRules ?? [],
     modelProfiles: params.modelProfiles ?? [],
+    inheritBehavioralOverrides: true,
     stateDir: outsideProject(params.stateDir, 'state'),
     recordsDir: outsideProject(params.recordsDir, 'records'),
     eventsDir: params.eventsDir ? outsideProject(params.eventsDir, 'events') : null,
@@ -360,9 +542,10 @@ async function reviewOnce(params) {
   if (signal?.aborted) return usage ? { ...cancelled, usage } : cancelled;
   // A JSON reply may still be awaiting reassessment when the next request fails.
   if (error && !usedTool) verdict = null;
+  const stalled = typeof error === 'string' && error.startsWith('stalled_no_activity:');
   const result = verdict ?? {
-    verdict: 'failed', findings: [],
-    error: error ? `Pi review failed: ${error}` : 'Missing valid final review verdict',
+    verdict: stalled ? 'timeout' : 'failed', findings: [],
+    error: error ? `Pi review ${stalled ? 'stalled' : 'failed'}: ${error}` : 'Missing valid final review verdict',
     ...(failedMessage && { failedMessage }),
   };
   return usage ? { ...result, usage } : result;
@@ -499,39 +682,43 @@ function secondLookPrompt({ spec, task, diff, interfaceCone = '' }) {
  */
 export async function runPiSecondLook({
   root, baseSha = null, model: reference, thinking: buildThinking = null, spec = null, task = '',
-  remainingMs = Infinity, signal = null, disabledRules = [], ...host
+  timeoutMs = null, remainingMs = Infinity, signal = null, disabledRules = [], ...host
 }) {
   const { model, thinking } = extraCheckModel(reference, buildThinking, { workload: 'second_look' });
   if (!task.trim()) return { skipped: 'there is no spec and no user message to compare the change with' };
-  const timeoutMs = Math.floor(Math.min(SECOND_LOOK_TIMEOUT_MS, remainingMs));
-  if (!(timeoutMs > 0)) return { skipped: 'the time limit was reached' };
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const limit = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const stopped = () => signal?.aborted ? 'it was cancelled' : `it took more than ${timeoutMs} ms`;
-
-  let request;
+  const finiteCaps = [timeoutMs, remainingMs].filter(v => typeof v === 'number' && Number.isFinite(v));
+  const capMs = finiteCaps.length ? Math.floor(Math.min(...finiteCaps)) : null;
+  if (capMs !== null && !(capMs > 0)) return { skipped: 'the time limit was reached' };
+  const { limit: activeLimit, cancel, why } = limitTo(capMs, signal);
   try {
-    limit.throwIfAborted();
-    const diff = await readChange(root, { baseSha, maxChars: SECOND_LOOK_MAX_CHARS - task.length, signal: limit });
-    if (!diff.trim()) return { skipped: 'there is no change to look at' };
-    const interfaceCone = extractInterfaceCone(root, diff, { disabledRules });
-    request = secondLookPrompt({ spec, task, diff, interfaceCone });
-  } catch (error) {
-    return { skipped: limit.aborted ? stopped() : error.message };
-  }
+    const stopped = () => why(`it took more than ${capMs} ms`);
 
-  let picks = null;
-  // A session without tools keeps Pi's system prompt and retries a failed request.
-  const { error, usage } = await runOnHost(host, model, {
-    cwd: root, thinking, tools: [], input: request.prompt, signal: limit,
-    onMessage(message) {
-      if (message?.role === 'assistant') picks = parseSecondLookPicks(message, request.mode);
-    },
-  });
-  const spent = usage ? { usage } : {};
-  if (limit.aborted) return { skipped: stopped(), ...spent };
-  if (picks === null && error) return { skipped: `the request failed: ${error}`, ...spent };
-  if (picks === null) return { skipped: `the reply named no ${request.mode}`, ...spent };
-  if (picks.length === 0) return { model, mode: request.mode, picks: [], abstained: true, ...spent };
-  return { model, mode: request.mode, picks, message: formatSecondLookMessage({ model, mode: request.mode, picks }), ...spent };
+    let request;
+    try {
+      activeLimit.throwIfAborted();
+      const diff = await readChange(root, { baseSha, maxChars: SECOND_LOOK_MAX_CHARS - task.length, signal: activeLimit });
+      if (!diff.trim()) return { skipped: 'there is no change to look at' };
+      const interfaceCone = extractInterfaceCone(root, diff, { disabledRules });
+      request = secondLookPrompt({ spec, task, diff, interfaceCone });
+    } catch (error) {
+      return { skipped: activeLimit.aborted ? stopped() : error.message };
+    }
+
+    let picks = null;
+    // A session without tools keeps Pi's system prompt and retries a failed request.
+    const { error, usage } = await runOnHost(host, model, {
+      cwd: root, thinking, tools: [], input: request.prompt, signal: activeLimit,
+      onMessage(message) {
+        if (message?.role === 'assistant') picks = parseSecondLookPicks(message, request.mode);
+      },
+    });
+    const spent = usage ? { usage } : {};
+    if (activeLimit.aborted) return { skipped: stopped(), ...spent };
+    if (picks === null && error) return { skipped: `the request failed: ${error}`, ...spent };
+    if (picks === null) return { skipped: `the reply named no ${request.mode}`, ...spent };
+    if (picks.length === 0) return { model, mode: request.mode, picks: [], abstained: true, ...spent };
+    return { model, mode: request.mode, picks, message: formatSecondLookMessage({ model, mode: request.mode, picks }), ...spent };
+  } finally {
+    cancel();
+  }
 }

@@ -24,6 +24,8 @@ import {
   createEngine,
   mergeTraceIncompleteReasons,
 } from '../src/core/index.mjs';
+import { createDefaultRegistry } from '../src/detectors/index.mjs';
+import { summarizeSession } from '../src/cli/session-summary.mjs';
 import { computeScorecard } from '../src/eval/scorecard.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1249,6 +1251,170 @@ describe('Evidence and finish decisions across events', () => {
     assert.equal(saved.length, count);
   });
 
+  function batchReminders(perSession) {
+    const capabilities = createStubAdapterCapabilities();
+    const adapter = createStubAdapter({ capabilities });
+    const engine = create([{
+      id: 'batch-calls',
+      when: { event: 'tool_result', detector: 'single_call_streak', params: { min: 4 } },
+      do: { tell: 'Batch independent calls.' },
+      expect: { detector: 'batched_turn', within_turns: 3 },
+      limit: { cooldown_turns: 6, per_session: perSession },
+    }], { capabilities, registry: createDefaultRegistry() });
+    const turn = (seq, count = 1) => runWithAdapter(engine, adapter, result(seq, { turn_call_count: count }));
+    return { engine, turn };
+  }
+
+  // node --test --test-name-pattern='batch reminder' test/core-engine.test.mjs
+  it('credits the delivered batch reminder when cooldown suppresses a repeat', () => {
+    const { engine, turn } = batchReminders(4);
+    for (let i = 1; i <= 5; i++) turn(i);
+    turn(6, 2);
+
+    const [reminder, repeat] = assertAllRecordsValid(engine);
+    assert.equal(reminder.delivery.status, 'delivered');
+    assert.equal(repeat.decision.suppression_reason, 'cooldown');
+    assert.equal(reminder.response.status, 'within_window');
+    assert.equal(reminder.response.deadline_turn, 7);
+    assert.equal(reminder.response.turns_after_delivery, 2);
+  });
+
+  it('records a missed batch reminder when the session limit suppresses repeats', () => {
+    const { engine, turn } = batchReminders(1);
+    for (let i = 1; i <= 8; i++) turn(i);
+
+    const [reminder, repeat] = assertAllRecordsValid(engine);
+    assert.equal(reminder.delivery.status, 'delivered');
+    assert.equal(repeat.decision.suppression_reason, 'session_limit');
+    assert.equal(reminder.response.status, 'miss');
+    assert.equal(reminder.response.deadline_turn, 7);
+  });
+
+  function editMismatches(secondPath, secondTurn = 2) {
+    const capabilities = createStubAdapterCapabilities();
+    const adapter = createStubAdapter({ capabilities });
+    const engine = create([{
+      id: 'edit-mismatch',
+      when: { event: 'tool_result', detector: 'edit_did_not_match' },
+      do: { tell: 'Check the target text.' },
+      expect: { detector: 'edit_succeeded', within_turns: 3 },
+      limit: { cooldown_turns: 2 },
+    }], { capabilities, registry: createDefaultRegistry() });
+    let seq = 0;
+    const mismatch = (turn, path) => runWithAdapter(engine, adapter, result(++seq, {
+      turn, tool: 'edit', path, is_error: true, output_excerpt: 'Text did not match',
+    }));
+    mismatch(1, 'lib.js');
+    mismatch(secondTurn, secondPath);
+    return function retry(turn, path) {
+      runWithAdapter(engine, adapter, result(++seq, { turn, tool: 'edit', path }));
+      return assertAllRecordsValid(engine);
+    };
+  }
+
+  // node --test --test-name-pattern='edit mismatch' test/core-engine.test.mjs
+  for (const [turn, status] of [[4, 'within_window'], [5, 'late_pass']]) {
+    it(`credits the delivered edit mismatch reminder after a suppressed repeat (${status})`, () => {
+      const retry = editMismatches('./lib.js');
+      const records = retry(turn, 'lib.js');
+      const [reminder, repeat] = records;
+      assert.equal(reminder.delivery.status, 'delivered');
+      assert.equal(repeat.decision.suppression_reason, 'cooldown');
+      assert.deepEqual(summarizeSession(records).failed_calls, { caught: 1, later_fixed: 1 });
+      assert.equal(reminder.response.status, status);
+      assert.equal(reminder.response.deadline_turn, 4);
+      assert.equal(repeat.response.status, 'none');
+    });
+  }
+
+  it('tracks an edit mismatch on a different file without crediting the first reminder', () => {
+    const retry = editMismatches('other.js');
+    const records = retry(4, 'other.js');
+    const [reminder, repeat] = records;
+    assert.equal(reminder.response.status, 'incomplete');
+    assert.equal(repeat.response.status, 'within_window');
+    assert.deepEqual(summarizeSession(records).failed_calls, { caught: 1, later_fixed: 0 });
+  });
+
+  it('credits each edit mismatch in a batch only when its file succeeds', () => {
+    const retry = editMismatches('other.js', 1);
+    const [first, second] = retry(2, 'other.js');
+    assert.equal(first.delivery.status, 'delivered');
+    assert.equal(second.decision.suppression_reason, 'cooldown');
+    assert.equal(first.response.status, 'incomplete');
+    assert.equal(second.response.observed_at_turn, 2);
+
+    const records = retry(3, './lib.js');
+    const [reminder, suppressed] = records;
+    assert.equal(reminder.response.status, 'within_window');
+    assert.equal(reminder.response.observed_at_turn, 3);
+    assert.equal(suppressed.response.status, 'within_window');
+    assert.equal(suppressed.response.observed_at_turn, 2);
+    assert.deepEqual(summarizeSession(records).failed_calls, { caught: 1, later_fixed: 1 });
+  });
+
+  function editReminders(rewriteTurns, editTurn) {
+    const capabilities = createStubAdapterCapabilities();
+    const adapter = createStubAdapter({ capabilities });
+    const engine = create([{
+      id: 'use-edit-tools',
+      when: { event: 'tool_result', detector: 'shell_rewrote_source' },
+      do: { tell: 'Use native edits.' },
+      expect: { detector: 'native_edit', within_turns: 5 },
+      limit: { cooldown_turns: 5, per_session: 2 },
+    }], { capabilities, registry: createDefaultRegistry() });
+    for (const turn of rewriteTurns) {
+      runWithAdapter(engine, adapter, result(turn, { command: "sed -i 's/red/blue/g' lib.js" }));
+    }
+    runWithAdapter(engine, adapter, edit(editTurn));
+    return assertAllRecordsValid(engine);
+  }
+
+  // node --test --test-name-pattern='native edit reminder' test/core-engine.test.mjs
+  it('credits a late edit to the delivered native edit reminder across cooldown', () => {
+    const [reminder, repeat] = editReminders([1, 2], 7);
+    assert.equal(reminder.delivery.status, 'delivered');
+    assert.equal(repeat.decision.suppression_reason, 'cooldown');
+    assert.equal(reminder.response.status, 'late_pass');
+    assert.equal(reminder.response.deadline_turn, 6);
+    assert.equal(reminder.response.turns_after_delivery, 6);
+    assert.equal(repeat.response.status, 'none');
+  });
+
+  it('credits an on-time edit to the latest native edit reminder across the session limit', () => {
+    const [first, second, repeat] = editReminders([1, 6, 7], 11);
+    assert.equal(first.response.status, 'incomplete');
+    assert.equal(second.delivery.status, 'delivered');
+    assert.equal(repeat.decision.suppression_reason, 'session_limit');
+    assert.equal(second.response.status, 'within_window');
+    assert.equal(second.response.deadline_turn, 11);
+    assert.equal(second.response.turns_after_delivery, 5);
+    assert.equal(repeat.response.status, 'none');
+  });
+
+  // node --test --test-name-pattern='replacing an expired reminder' test/core-engine.test.mjs
+  it('preserves an unknown response when replacing an expired reminder', () => {
+    const engine = create([{
+      id: 'missing-path',
+      when: { event: 'tool_result', detector: 'path_not_found' },
+      do: { tell: 'Check the path.' },
+      expect: { detector: 'path_found', within_turns: 3 },
+    }], { registry: createDefaultRegistry() });
+    const missing = (turn, path) => result(turn, { tool: 'read', path, is_error: true, output_excerpt: 'ENOENT' });
+    const statusAt = (turn) => engine.getRecords().find((r) => r.opportunity.turn === turn).response.status;
+
+    engine.evaluate(missing(1, 'src/main.js'));
+    engine.evaluate(result(2, { tool: 'find' })); // No path ties the lookup to the missing file.
+    assert.equal(statusAt(1), 'unknown');
+
+    const replacement = engine.evaluate(missing(5, 'docs/intro.md'));
+    assert.equal(statusAt(1), 'unknown');
+    assert.equal(replacement.records[0].opportunity.obligation_armed, true);
+
+    engine.evaluate(missing(9, 'lib/utils.js'));
+    assert.equal(statusAt(5), 'miss');
+  });
+
   it('keeps an expected command open while its result is unknown', () => {
     const engine = create();
     engine.evaluate(edit());
@@ -1299,6 +1465,48 @@ describe('Evidence and finish decisions across events', () => {
     engine.evaluate(result(4, { command: 'npm test', exit_code: 0 }));
     assert.deepEqual(engine.getRecords(), completed);
     assert.deepEqual(engine.evaluate(finish(5)).records, []);
+  });
+
+  function reviewNeedingFix() {
+    const { id, when, do: action, expect } = review;
+    const engine = create([{ id, when, do: action, expect }], { registry: createDefaultRegistry() });
+    const adapter = createStubAdapter();
+    runWithAdapter(engine, adapter, finish(1));
+    engine.evaluate(finish(2, {
+      role: 'review', finish_kind: 'review_verdict', verdict: 'needs-fix',
+      review_result: {
+        reviewer_session_id: 'initial', verdict: 'needs-fix',
+        findings: [{ severity: 'blocking', summary: 'Missing input check.' }],
+      },
+    }));
+
+    return { engine, adapter };
+  }
+
+  // node --test --test-name-pattern='needs-fix response' test/core-engine.test.mjs
+  it('keeps a needs-fix response when the build is accepted without another verdict', () => {
+    const { engine } = reviewNeedingFix();
+    engine.evaluate(finish(3, { finish_status: 'accepted' }));
+
+    const [first] = assertAllRecordsValid(engine);
+    assert.equal(first.response.status, 'miss');
+    assert.equal(first.response.cleared_finish_gate, false);
+  });
+
+  it('keeps a needs-fix response separate from a passing review of a repair', () => {
+    const { engine, adapter } = reviewNeedingFix();
+    const repaired = { git: { diff_sha256: other } };
+    runWithAdapter(engine, adapter, finish(3, { observations: repaired }));
+    engine.evaluate(finish(4, {
+      role: 'review', finish_kind: 'review_verdict', verdict: 'pass', observations: repaired,
+      review_result: { reviewer_session_id: 'follow-up', verdict: 'pass', findings: [] },
+    }));
+
+    const [first, second] = assertAllRecordsValid(engine);
+    assert.equal(first.delivery.status, 'delivered');
+    assert.equal(first.response.status, 'miss');
+    assert.equal(first.response.cleared_finish_gate, false);
+    assert.equal(second.response.status, 'within_window');
   });
 
   it('keeps builder checks open for repair after an isolated review times out', () => {

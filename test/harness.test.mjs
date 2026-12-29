@@ -10,6 +10,7 @@ import { main, prepareReview } from '../src/cli/harness.mjs';
 import { resolveWorkloadThinking } from '../src/config/family-policy.mjs';
 import { buildProtocol } from '../src/harness/behavior-protocol.mjs';
 import { killGroups, runBash } from '../src/harness/bash.mjs';
+import { startModulator } from '../src/harness/modulator.mjs';
 import { openPiFileTools } from '../src/harness/pi-model.mjs';
 import { readSession } from '../src/harness/saved-session.mjs';
 import { runSession, transcriptProblem } from '../src/harness/session.mjs';
@@ -117,6 +118,19 @@ test('the repository review cap stops a second paid review after repair', async 
   assert.equal(script.steps.length, 1);
   assert.match(result.reason, /limit on automatic reviews/);
   assert.equal(warnings.filter(warning => /limit on automatic reviews/.test(warning)).length, 1);
+});
+
+test('without --second-look the harness caps self-reviews at two passes matching Pi', async t => {
+  const repo = setup(t);
+  const script = scripted([
+    fix('*'), text('Done.'), text(REJECT),
+    fix('/'), text('Fixed.'), text(REJECT),
+    fix('+'), text('Fixed again.'), text(PASS),
+  ]);
+  const result = await build(repo, script.complete);
+  assert.equal(result.outcome, 'blocked');
+  assert.equal(script.steps.length, 1, 'third review must not run without --second-look');
+  assert.match(result.reason, /limit on automatic reviews/);
 });
 
 test('a tighter repository spending limit stops the next model request', async t => {
@@ -241,6 +255,36 @@ test('a finding rejected with the words of the task finishes the build and is re
 });
 
 // node --test --test-name-pattern='summary-only' test/harness.test.mjs
+test('a summary-only blocker reaches the repair reviewer as one finding', async t => {
+  const rejection = { verdict: 'needs-fix', summary: 'Wrong operator.\nUse addition.', findings: [] };
+  const { complete, contexts } = scripted([fix('*'), text('Done.'), text(rejection), fix('+'), text('Fixed.'), text(PASS)]);
+  const result = await build(setup(t), complete);
+  assert.equal(result.outcome, 'finished', result.reason);
+  assert.match(contexts[5].messages[0].content, /^1\. Wrong operator\. Use addition\.$/m);
+});
+
+test('a mixed repair keeps the original finding number and omits rejected and advisory items', async t => {
+  const review = { ...REJECT, findings: [
+    { severity: 'blocking', summary: 'Rejected request' },
+    { severity: 'advisory', summary: 'Optional cleanup' },
+    ...REJECT.findings,
+  ] };
+  const { complete, contexts } = scripted([fix('*'), text('Done.'), text(review), fix('+'), REJECTION, text(PASS)]);
+  const result = await build(setup(t), complete);
+  assert.equal(result.outcome, 'finished', result.reason);
+  const prompt = contexts[5].messages[0].content;
+  assert.match(prompt, /^3\. \[add\.mjs:1\] multiplies$/m);
+  assert.doesNotMatch(prompt, /Rejected request|Optional cleanup/);
+});
+
+test('an advisory-only repair carries the finding the builder had to answer', async t => {
+  const review = { ...REJECT, findings: [{ severity: 'advisory', summary: 'Wrong sign' }] };
+  const { complete, contexts } = scripted([fix('*'), text('Done.'), text(review), fix('+'), text('Fixed.'), text(PASS)]);
+  const result = await build(setup(t), complete);
+  assert.equal(result.outcome, 'finished', result.reason);
+  assert.match(contexts[5].messages[0].content, /^1\. Wrong sign$/m);
+});
+
 test('a rejected summary-only review points to the reported finding', async t => {
   const { complete } = scripted([fix('+'), text('Done.'), text({ ...REJECT, findings: [] }), REJECTION]);
   const result = await build(setup(t), complete);
@@ -383,6 +427,51 @@ test('a committed change must be uncommitted so it can be reviewed', async t => 
   const result = await build(repo, complete);
   assert.equal(result.outcome, 'finished', result.reason);
   assert.equal(result.reviewed, true);
+});
+
+// node --test --test-name-pattern='verifier spending|verifier intake' test/harness.test.mjs
+test('verifier spending shares the build limit and stops authoring at the cap', async t => {
+  for (const limit of [0.02, 1]) {
+    const repo = setup(t);
+    configure(repo, { disabled_rules: ['fresh-self-review'] });
+    const spend = { usd: 0, limit };
+    let calls = 0;
+    const result = await build(repo, scripted([fix('+'), text('Done.')]).complete, {
+      spend,
+      specVerifier: 'finish',
+      async verifierSearch({ onMessage }) {
+        calls++;
+        onMessage({ role: 'assistant', content: [text({ obligations: [] })] });
+        return { usage: { spend_usd: 0.05 } };
+      },
+    });
+    assert.equal(result.outcome, 'finished', result.reason);
+    assert.equal(calls, limit === 1 ? 1 : 0);
+    assert.equal(Math.round(spend.usd * 100), limit === 1 ? 7 : 2);
+  }
+});
+
+test('a turn limit cancels verifier intake and accounts for its final usage before return', { timeout: 10000 }, async t => {
+  const repo = setup(t);
+  const spend = { usd: 0, limit: 1 };
+  const started = Promise.withResolvers();
+  const script = scripted([fix('+')]);
+  let cancelled = false;
+  const result = await build(repo, async ctx => {
+    await started.promise;
+    return script.complete(ctx);
+  }, {
+    maxTurns: 1, spend, specVerifier: 'intake', signal: AbortSignal.timeout(5000),
+    async verifierSearch({ signal }) {
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      cancelled = true;
+      return { usage: { spend_usd: 0.03 } };
+    },
+  });
+  assert.equal(result.outcome, 'turn-limit');
+  assert.equal(cancelled, true);
+  assert.equal(Math.round(spend.usd * 100), 4);
 });
 
 test('self-reviews count toward the spending limit', async t => {
@@ -658,7 +747,7 @@ for (const suffix of ['\n', '']) {
       .filter(message => message.role === 'toolResult');
     assert.match(tail.content[0].text, /return 104;/);
     assert.doesNotMatch(tail.content[0].text, /Use offset=/, 'the final page covers the entire tail');
-    assert.match(tiny.content[0].text, /entry_104/, 'the tiny page still expands to its declaration');
+    assert.match(tiny.content[0].text, /^\}/, 'the single-line page returns the requested closing brace');
     assert.equal(next.isError, !suffix);
     assert.doesNotMatch(next.content[0].text, /entry_104|Use offset=/, 'the next page cannot repeat the tail');
     assert.equal(beyond.isError, true);
@@ -1059,6 +1148,27 @@ test('a TypeScript change from messages alone still needs a check', async t => {
   assert.ok(result.unrestored_checks.includes('ts-typecheck-before-finish'));
 });
 
+// node --test --test-name-pattern='a resumed repair' test/harness.test.mjs
+test('a resumed repair gets the follow-up review deadline', async t => {
+  const repo = setup(t);
+  await build(repo, scripted([fix('*'), text('Done.'), text(REJECT)]).complete, { maxTurns: 2 });
+  const saved = readSession(sessionFile(repo), PI_TOOLS);
+  const requests = [];
+  const { controller } = await startModulator({
+    role: 'build', mode: 'active', cwd: repo.cwd, repoPath: repo.cwd, stacks: [],
+    stateDir: join(repo.outer, 'state'), scratchDir: join(repo.outer, 'scratch'),
+    sessionId: 'resumed', model: 'mock/workhorse', reviewDepth: 0, saved,
+    reviewRunner: async ({ followUp, maxElapsedMs }) => {
+      requests.push({ followUp, maxElapsedMs });
+      return PASS;
+    },
+  });
+  writeFileSync(join(repo.cwd, 'add.mjs'), 'export const add = (a, b) => a + b;\n');
+  await controller.onTurnStart();
+  await controller.onFinishAttempt({ finish_kind: 'stop' });
+  assert.deepEqual(requests, [{ followUp: true, maxElapsedMs: null }]);
+});
+
 test('a continued session keeps its review count and open findings', async t => {
   const repo = setup(t);
   configure(repo, { budgets: { retries: { max_review_passes_per_session: 1 } } });
@@ -1092,6 +1202,9 @@ for (const [limit, passes] of [[0.75, 2], [0.60, 1]]) {
     } else {
       assert.equal(result.outcome, 'finished', result.reason);
       assert.equal(result.reviewed, true);
+      const prompt = reviewer.contexts[0].messages[0].content;
+      assert.match(prompt, /final review pass/);
+      assert.match(prompt, /multiplies/);
     }
   });
 }

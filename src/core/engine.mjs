@@ -33,6 +33,7 @@ import {
 import {
   adoptObligations,
   armOrResetObligation,
+  editMismatchKey,
   evaluateObligationsForEvent,
   finalizeObligationsOnFinish,
   getUnresolvedFinishObligations,
@@ -317,6 +318,7 @@ function normalizeSilentObserverRules({
  * @param {{
  *   packs?: import('../contracts/types.mjs').RulePack[],
  *   disabledRules?: string[],
+ *   buildDisabledRules?: string[], // Additional exclusions only while the session is in build.
  *   approvedTeamDigests?: string[],
  *   skipUnapprovedTeamPacks?: boolean,
  *   registry: import('../contracts/types.mjs').RegistryInterface,
@@ -334,6 +336,7 @@ function normalizeSilentObserverRules({
 export function createEngine({
   packs = [],
   disabledRules = [],
+  buildDisabledRules = [],
   approvedTeamDigests = [],
   skipUnapprovedTeamPacks = false,
   registry,
@@ -396,6 +399,11 @@ export function createEngine({
     skipUnapprovedTeamPacks,
   });
 
+  // Role switches share session accounting, obligations and reminder limits.
+  const buildRules = buildDisabledRules.length
+    ? activeRules.filter(({ rule }) => !buildDisabledRules.includes(rule.id))
+    : activeRules;
+  const rulesFor = event => event.role === 'build' ? buildRules : activeRules;
   const reminders = timingStudy || !modelProfiles.length ? [] : profileRules(structuredClone(modelProfiles), {
     registry, capabilities,
     blocked: new Set([...disabledRules, ...silentRuleIds, ...activation.explain.map(r => r.rule_id),
@@ -436,9 +444,25 @@ export function createEngine({
     };
   }
 
-  function shouldArmExpectation(actionType, status, reason) {
+  function shouldArmExpectation(rule, status, reason, obligations, event) {
     if (status === 'selected') return true;
-    if (actionType === 'review') return false;
+    if (Object.hasOwn(rule.do, 'review')) return false;
+    // The call threshold stays met even on the read that answers the one-time
+    // caller reminder. Keep its original deadline and leave finish gates alone.
+    if (reason === 'session_limit' && rule.limit?.per_session === 1 && !rule.if_ignored &&
+        rule.when.detector === 'calls_made' && rule.expect.detector === 'read_outside_diff') return false;
+    // The reassessed verdict answers the one-time request even if all blocking findings stand.
+    if (reason === 'session_limit' && rule.limit?.per_session === 1 && !rule.if_ignored &&
+        Object.hasOwn(rule.do, 'refuse') && rule.when.detector === 'blocking_findings_over' &&
+        rule.expect.detector === 'findings_reassessed') return false;
+    // A suppressed repeat must not move the open reminder's deadline.
+    const editKey = editMismatchKey(rule, event);
+    const open = obligations.get(editKey ?? rule.id);
+    if ((reason === 'cooldown' || reason === 'session_limit') && !rule.if_ignored && open?.cleared === false) {
+      if (rule.when.detector === 'single_call_streak' && rule.expect.detector === 'batched_turn') return false;
+      if (rule.when.detector === 'shell_rewrote_source' && rule.expect.detector === 'native_edit') return false;
+      if (reason === 'cooldown' && editKey) return false;
+    }
     // Missing text suppresses only the message. The rule still matched.
     if (reason === 'facts_unavailable') return true;
     return conflictResolution.message_cap_exempts_obligation_arming !== false &&
@@ -714,7 +738,7 @@ export function createEngine({
 
       const recordId = boundedId('obs', event.session_id, ++observerRecordCounter);
       let armedObligation = null;
-      if (rule.expect && shouldArmExpectation(info.action_type, decisionStatus, suppressionReason)) {
+      if (rule.expect && shouldArmExpectation(rule, decisionStatus, suppressionReason, session.observerObligations, event)) {
         armedObligation = armOrResetObligation({
           session,
           obligationsMap: session.observerObligations,
@@ -876,7 +900,7 @@ export function createEngine({
       const matchedCandidates = [];
       let reviewUndetermined = false;
       if (!isOrdinaryChatReply) {
-        for (const { resolvedRule, trig } of evaluateRuleTriggers(activeRules, event, session, registry)) {
+        for (const { resolvedRule, trig } of evaluateRuleTriggers(rulesFor(event), event, session, registry)) {
           if (!trig.matched) {
             // There are changes, but not enough evidence to tell whether they need a review.
             if (trig.unknown && Object.hasOwn(resolvedRule.rule.do, 'review')) {
@@ -1045,12 +1069,12 @@ export function createEngine({
 
         // Arm or link obligation:
         // - Obligation escalations on finish link to their existing open obligation.
-        // - Tell/change rules with `expect` arm/reset even when suppressed by cooldown/session/turn/start cap.
+        // - A new check can arm even when a limit suppresses its message.
         // - Review rules with `expect` arm only when selected (review actually launches).
         let obligation = cand.obligation ?? null;
         if (obligation) {
           linkRecordToObligation(obligation, recordId);
-        } else if (rule.expect && shouldArmExpectation(cand.action_type, item.status, item.suppression_reason)) {
+        } else if (rule.expect && shouldArmExpectation(rule, item.status, item.suppression_reason, session.obligations, event)) {
           obligation = armOrResetObligation({
             session,
             obligationsMap: session.obligations,
@@ -1248,7 +1272,7 @@ export function createEngine({
     // Check a finish trigger before recording an attempt or consuming a refusal.
     matchesFinishRule(ruleId, event) {
       const session = sessions.get(event.session_id);
-      const resolved = activeRules.find(({ rule }) => rule.id === ruleId);
+      const resolved = rulesFor(event).find(({ rule }) => rule.id === ruleId);
       return Boolean(session && resolved && event.type === 'finish' &&
         evaluateRuleTrigger(resolved, event, session, registry).matched);
     },

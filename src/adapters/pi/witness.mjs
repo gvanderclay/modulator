@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { SECOND_LOOK_MAX_CHARS } from '../../harness/second-look.mjs';
 import { reviewTestScopeRefusal } from '../../review-test-scope.mjs';
 import { isPathInsideDir } from '../../packs/local-files.mjs';
+import { limitTo, scheduleDeadline } from './deadline.mjs';
 import { loadHostPi } from './host-pi.mjs';
 import { openModelRuntime, resolveSessionModel, runInProcessSession } from './in-process-session.mjs';
 import { clipText, createIsolatedWorkspace, resolveExternalBaseDir } from './isolated-review.mjs';
@@ -23,8 +24,8 @@ export const WITNESS_MARK = '[modulator witness]';
 export const WITNESS_REPLAY_MARK = '[modulator witness: replay]';
 const CLOSING = 'Verify each observation against the specification, fix any genuine defect, and leave code that already follows the specification as it is. Do not modify the witness files.';
 
-/** How long each other model may search. */
-export const WITNESS_TIMEOUT_MS = 30 * 60_000;
+/** Explicit total wall-clock cap for witness search; null defers to the subsession liveness watchdog. */
+export const WITNESS_TIMEOUT_MS = null;
 const PROBE_TIMEOUT_MS = 90_000;
 const MAX_WITNESSES = 3;
 const MAX_PROBE_BYTES = 256 * 1024;
@@ -195,20 +196,23 @@ async function copyDependencies(root, path, omittedLinks, signal) {
 
 /** Only the parent can opt a disposable Pi review into command execution. */
 export async function createReviewShell({
-  piAgent, projectRoot, workspaceRoot, workspacePath, isolationKind, reviewDepth, signal = new AbortController().signal,
+  piAgent, projectRoot, workspaceRoot, workspacePath, isolationKind, omittedLinks = [], reviewDepth, signal = new AbortController().signal,
 }) {
-  if (isolationKind === 'git_worktree') await copyDependencies(projectRoot, workspaceRoot, [], signal);
+  if (isolationKind === 'git_worktree') await copyDependencies(projectRoot, workspaceRoot, omittedLinks, signal);
   signal.throwIfAborted();
   const env = { ...isolatedEnv(process.env, workspacePath), MODULATOR_REVIEW_DEPTH: String(reviewDepth) };
   // A shell startup script or nested test runner can change what a probe runs.
   delete env.BASH_ENV;
   delete env.ENV;
   delete env.NODE_TEST_CONTEXT;
-  return searchShell(piAgent, workspacePath, env, { maxSeconds: 90 });
+  return {
+    ...searchShell(piAgent, workspacePath, env, { maxSeconds: 90 }),
+    omittedLinks: omittedLinks.filter(name => !existsSync(join(workspaceRoot, name))),
+  };
 }
 
 /** A fresh copy of the project with the builder's current changes and the installed dependencies. */
-async function copyProject({ root, baseSha, baseline, scratchDir, signal }) {
+export async function copyProject({ root, baseSha, baseline, scratchDir, signal }) {
   signal.throwIfAborted();
   const workspace = withoutIndexRefresh(() => createIsolatedWorkspace({ cwd: root, scratchDir, sessionId: 'copy', baseSha, baseline }));
   const remove = () => rm(workspace.containerPath, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
@@ -217,6 +221,37 @@ async function copyProject({ root, baseSha, baseline, scratchDir, signal }) {
     const path = realpathSync.native(workspace.workspacePath);
     await copyDependencies(root, path, workspace.omittedLinks, signal);
     return { path, remove };
+  } catch (error) {
+    await remove();
+    throw error;
+  }
+}
+
+/** A fresh disposable copy of the clean starting commit (`baseSha` or `HEAD`) with dependencies and zero builder edits. */
+export async function copyCleanBaseProject({ root, baseSha = null, scratchDir = null, signal }) {
+  signal.throwIfAborted();
+  const absCwd = realpathSync.native(root);
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  gitEnv.GIT_OPTIONAL_LOCKS = '0';
+  const git = async (cwd, args) =>
+    (await execFileAsync('git', args, { cwd, signal, maxBuffer: 64 * 1024 * 1024, env: gitEnv })).stdout;
+  const topRoot = (await git(absCwd, ['rev-parse', '--show-toplevel'])).trim();
+  const base = (baseSha && baseSha.trim()) || (await git(topRoot, ['rev-parse', 'HEAD'])).trim();
+  const container = realpathSync.native(
+    await mkdtemp(join(resolveExternalBaseDir(scratchDir, topRoot, 'spec-verifier'), 'head-')),
+  );
+  const remove = () => rm(container, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  try {
+    const bareRepo = join(container, 'repo.git');
+    const worktree = join(container, 'worktree');
+    await git(container, ['init', '--bare', '--template=', bareRepo]);
+    await git(bareRepo, ['config', 'core.autocrlf', 'false']);
+    await git(bareRepo, ['-c', 'protocol.version=2', 'fetch', '--no-tags', '--depth=1', topRoot, base]);
+    await git(bareRepo, ['worktree', 'add', '--detach', worktree, base]);
+    await copyDependencies(topRoot, worktree, [], signal);
+    const subRel = relative(topRoot, absCwd);
+    const path = realpathSync.native(subRel ? join(worktree, subRel) : worktree);
+    return { path, baseSha: base, remove };
   } catch (error) {
     await remove();
     throw error;
@@ -294,13 +329,13 @@ function runCommand(command, { cwd, env, timeoutMs, signal }) {
     let output = '';
     let timedOut = false;
     const stop = () => stopPi(child);
-    const timer = setTimeout(() => {
+    const cancelDeadline = scheduleDeadline(timeoutMs, () => {
       timedOut = true;
       stop();
-    }, timeoutMs);
+    });
     signal.addEventListener('abort', stop, { once: true });
     const settle = () => {
-      clearTimeout(timer);
+      cancelDeadline();
       signal.removeEventListener('abort', stop);
     };
     for (const stream of [child.stdout, child.stderr]) {
@@ -333,9 +368,13 @@ function restoreProbe({ path, code }) {
 }
 
 /** Run one frozen probe in its own fresh copy. The first run must not replace a file of the project. */
-async function runProbe(probe, { root, baseSha, baseline, scratchDir, signal, env, probeTimeoutMs, firstRun = false }) {
+export async function runProbe(probe, {
+  root, baseSha, baseline, scratchDir, signal, env, probeTimeoutMs, firstRun = false, cleanBaseOnly = false, customCmd = null,
+}) {
   restoreProbe(probe);
-  const copy = await copyProject({ root, baseSha, baseline, scratchDir, signal });
+  const copy = cleanBaseOnly
+    ? await copyCleanBaseProject({ root, baseSha, scratchDir, signal })
+    : await copyProject({ root, baseSha, baseline, scratchDir, signal });
   try {
     if (probe.relDest) {
       const dest = probeDestination(copy.path, probe.relDest);
@@ -343,10 +382,11 @@ async function runProbe(probe, { root, baseSha, baseline, scratchDir, signal, en
       await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, probe.code, { mode: 0o755 });
     }
+    const cmd = customCmd ?? probe.runCmd;
     // A project script run by the probe must not start another billed witness check.
-    const refusal = reviewTestScopeRefusal(probe.runCmd, copy.path);
+    const refusal = reviewTestScopeRefusal(cmd, copy.path);
     if (refusal) return { status: 'probe-invalid', output: refusal };
-    const result = await runCommand(probe.runCmd, {
+    const result = await runCommand(cmd, {
       cwd: copy.path, env: { ...isolatedEnv(env, copy.path), MODULATOR_REVIEW_DEPTH: '1' }, timeoutMs: probeTimeoutMs, signal,
     });
     const output = result.output.replaceAll(copy.path, '.');
@@ -482,7 +522,9 @@ function searchTools() {
  * here, so the commands of the search get no credential at all. An extension passes its own `piAgent`,
  * `modelRegistry` and model. Other callers use the installed Pi and the logins that it has saved.
  */
-export function searchInSession({ piAgent = null, modelRegistry = null, currentModel = null } = {}) {
+export function searchInSession({
+  piAgent = null, modelRegistry = null, currentModel = null, heartbeatPath = null, watchdogLimits, watchdogPollMs,
+} = {}) {
   return async ({ model, thinking, cwd, env, marks, prompt, signal, onMessage }) => {
     const pi = piAgent ?? (await loadHostPi()).piAgent;
     const { modelRuntime, close } = await openModelRuntime(pi, modelRegistry);
@@ -495,6 +537,9 @@ export function searchInSession({ piAgent = null, modelRegistry = null, currentM
         result = await runInProcessSession({
           piAgent: pi, modelRuntime, cwd, model: resolved.model, thinking,
           tools: searchTools(), customTools: [shell.tool], input: prompt, signal, onMessage,
+          heartbeatPath,
+          ...(watchdogLimits !== undefined ? { watchdogLimits } : {}),
+          ...(watchdogPollMs !== undefined ? { watchdogPollMs } : {}),
         });
       }
       const { error, usage } = result;
@@ -591,7 +636,7 @@ function noListReason(message) {
 }
 
 /** Take a copy of the probe that no longer refers to the other model's own copy of the project. */
-async function freezeProbe(witness, index, { witnessDir, advRepo }) {
+export async function freezeProbe(witness, index, { witnessDir, advRepo }) {
   const source = await resolveProbeFile(witness, { witnessDir, advRepo });
   if (!source) return null;
   const local = text => text.replaceAll(advRepo, '.');
@@ -604,13 +649,6 @@ async function freezeProbe(witness, index, { witnessDir, advRepo }) {
     path: inRepo ? join(witnessDir, `probe-${index + 1}-${basename(source)}`) : source,
     code: local(await readFile(source, 'utf8')),
   };
-}
-
-/** Abort with the caller's signal or at the end of the build's time. `why` says which it was. */
-function limitTo(remainingMs, signal) {
-  const signals = [signal, remainingMs < 2 ** 31 && AbortSignal.timeout(Math.max(0, Math.floor(remainingMs)))].filter(Boolean);
-  const limit = signals.length ? AbortSignal.any(signals) : new AbortController().signal;
-  return { limit, why: () => signal?.aborted ? 'it was cancelled' : 'the time limit was reached' };
 }
 
 /**
@@ -626,7 +664,8 @@ export async function findWitnesses({
 }) {
   const { model, thinking } = extraCheckModel(reference, buildThinking, { workload: 'witness' });
   if (!task.trim()) return { skipped: 'there is no spec and no user message to compare the change with' };
-  const { limit, why } = limitTo(remainingMs, signal);
+  let requestDeadline;
+  const { limit, why, cancel } = limitTo(remainingMs, signal);
   let container = null;
   let adversary = null;
   let spent = {};
@@ -637,6 +676,9 @@ export async function findWitnesses({
   let found = null;
   try {
     limit.throwIfAborted();
+    if (Number.isFinite(timeoutMs) && timeoutMs <= 0) {
+      return { skipped: 'the time limit was reached' };
+    }
     if (task.length > SECOND_LOOK_MAX_CHARS) return { skipped: 'the task is too large for one request' };
     if (!baseline && !await hasChange(root, { baseSha, signal: limit })) return { skipped: 'there is no change to check' };
     container = realpathSync.native(await mkdtemp(join(resolveExternalBaseDir(scratchDir, root, 'witness'), 'pass-')));
@@ -645,7 +687,7 @@ export async function findWitnesses({
     const project = { root, baseSha, baseline, scratchDir: container, signal: limit };
     adversary = await copyProject(project);
 
-    const searchTimeout = AbortSignal.timeout(timeoutMs);
+    requestDeadline = limitTo(timeoutMs, limit);
     // A Modulator that the other model starts must not start more reviews.
     const depth = String(reviewDepth + 1);
     let listed = null;
@@ -653,7 +695,7 @@ export async function findWitnesses({
     const { error, usage } = await runSearch({
       model, thinking, cwd: adversary.path, env, prompt: searchPrompt({ task, witnessDir }),
       marks: { MODULATOR_REVIEW_DEPTH: depth },
-      signal: AbortSignal.any([limit, searchTimeout]),
+      signal: requestDeadline.limit,
       onMessage(message) {
         if (message?.role !== 'assistant') return;
         reply = message;
@@ -661,8 +703,8 @@ export async function findWitnesses({
       },
     });
     if (usage) spent = { usage };
-    limit.throwIfAborted();
-    if (searchTimeout.aborted) return { skipped: `it took more than ${timeoutMs} ms`, ...spent };
+    requestDeadline.cancel();
+    requestDeadline.limit.throwIfAborted();
     if (error) return { skipped: error, ...spent };
     if (!listed) return { skipped: noListReason(reply), ...spent };
 
@@ -679,8 +721,11 @@ export async function findWitnesses({
     found = { model, witnesses, dispose, ...spent };
     return found;
   } catch (error) {
+    if (requestDeadline?.timedOut()) return { skipped: `it took more than ${timeoutMs} ms`, ...spent };
     return { skipped: limit.aborted ? why() : String(error?.message ?? error), ...spent };
   } finally {
+    requestDeadline?.cancel();
+    cancel();
     await adversary?.remove();
     if (!found?.witnesses.length) dispose();
   }
@@ -694,7 +739,7 @@ export async function findWitnesses({
 export async function replayWitnesses(found, {
   root, baseSha = null, baseline = null, remainingMs = Infinity, signal = null, env = process.env, probeTimeoutMs = PROBE_TIMEOUT_MS,
 }) {
-  const { limit, why } = limitTo(remainingMs, signal);
+  const { limit, why, cancel } = limitTo(remainingMs, signal);
   try {
     const witnesses = [];
     let invalid = 0;
@@ -707,6 +752,8 @@ export async function replayWitnesses(found, {
     return invalid ? { witnesses, invalid } : { witnesses };
   } catch (error) {
     return { skipped: limit.aborted ? why() : String(error?.message ?? error) };
+  } finally {
+    cancel();
   }
 }
 
@@ -747,7 +794,7 @@ function pruneInternalFrames(rawOutput) {
   return kept.join('\n').trim();
 }
 
-function extractFailingProbeWindow(witness, windowLines = 10) {
+export function extractFailingProbeWindow(witness, windowLines = 10) {
   const code = cleanBlock(witness?.code ?? '');
   if (!code) return null;
   const codeLines = code.split('\n');
@@ -783,7 +830,7 @@ function extractFailingProbeWindow(witness, windowLines = 10) {
   return { failLine, start, end, snippet: numbered };
 }
 
-function collectWitnessCheckoutJsFiles(cwd) {
+export function collectWitnessCheckoutJsFiles(cwd) {
   if (!cwd || typeof cwd !== 'string') return null;
   const files = new Map();
   const stack = [''];
@@ -910,7 +957,7 @@ function resolveExportDef(relPath, symbolName, filesMap, seen = new Set()) {
   return null;
 }
 
-function resolveProbeCheckoutCone(probeCode, filesMap) {
+export function resolveProbeCheckoutCone(probeCode, filesMap) {
   if (!filesMap || filesMap.size === 0 || !probeCode) return null;
   const fileSet = new Set(filesMap.keys());
   const code = String(probeCode);

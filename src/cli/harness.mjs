@@ -47,9 +47,11 @@ Options:
                                        remaining defects with probes that run on this computer. Replaces the
                                        self-review unless --review-model is set (build or continue).
                                        "self" is the build model
-  --use-user-config                    Also use the models, opinions, disabled rules, mode and model
-                                       profiles from your user config. Options come first. Off by default,
-                                       so that runs do not depend on the computer
+  --config <file>                      Load personal Modulator settings from this YAML config file outside
+                                       the checkout
+  --use-user-config                    Also use the models, opinions, disabled rules and behavioral
+                                       profiles from your default user config (~/.config/modulator/config.yaml).
+                                       Options come first. Off by default, so that runs do not depend on the computer
 
 "build" needs a clean checkout and leaves its changes there, uncommitted.
 "continue" needs a checkout that already contains the saved session's changes.
@@ -182,6 +184,7 @@ async function run(argv, openModel, cancel) {
     options: {
       model: { type: 'string' }, 'review-model': { type: 'string' }, spec: { type: 'string' }, budget: { type: 'string', default: '5' }, minutes: { type: 'string', default: '60' }, turns: { type: 'string' },
       stack: { type: 'string', multiple: true, default: [] }, mode: { type: 'string' },
+      config: { type: 'string' },
       'use-user-config': { type: 'boolean', default: false },
       protocol: { type: 'boolean', default: false },
       'pi-tools': { type: 'boolean', default: false },
@@ -202,8 +205,14 @@ async function run(argv, openModel, cancel) {
     checkGitEnvironment();
     return (await execute('git', ['rev-parse', '--show-toplevel'], { signal: cancel.signal })).trimEnd();
   };
-  const settings = values['use-user-config']
-    ? resolveSessionConfig({ adapterId: 'harness', cwd: await findRoot(), cliFlags: { mode: values.mode } }) : null;
+  const root = await findRoot();
+  const useConfig = Boolean(values['use-user-config'] || values.config !== undefined);
+  const configEnv = values.config !== undefined
+    ? { ...process.env, MODULATOR_USER_CONFIG: values.config }
+    : process.env;
+  const settings = useConfig
+    ? resolveSessionConfig({ adapterId: 'harness', cwd: root, env: configEnv, cliFlags: { mode: values.mode } })
+    : null;
   for (const warning of settings?.warnings ?? []) warn(`${warning}.`);
   if (settings && role === 'build') {
     values['review-model'] ??= settings.models.review ?? undefined;
@@ -231,7 +240,6 @@ async function run(argv, openModel, cancel) {
 
   const timeoutMs = Math.ceil(minutes * 60_000);
   if (timeoutMs > 2 ** 31 - 1) throw new Error('--minutes exceeds the supported timer range.');
-  const root = await findRoot();
   const stateDir = resolve(process.env.MODULATOR_STATE_DIR || defaultStateDir());
   const runDir = join(stateDir, 'runs', `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
   if (!isPathOutsideCheckout(runDir, root)) throw new Error('MODULATOR_STATE_DIR must be outside the checkout.');
@@ -315,7 +323,9 @@ async function run(argv, openModel, cancel) {
         role, task, cwd, repoPath: root, complete: model.complete, retry: model.retry, model: model.label, contextWindow: model.contextWindow,
         repairComplete: repairModel.complete,
         reviewer: { complete: reviewModel.complete, retry: reviewModel.retry, model: reviewModel.label, contextWindow: reviewModel.contextWindow },
-        mode: values.mode, stacks: values.stack, opinions: settings?.opinions, disabledRules: settings?.disabledRules, useUserConfig: values['use-user-config'], stateDir, runDir, spend, minutes, onWarning: warn,
+        mode: values.mode, stacks: values.stack, opinions: settings?.opinions, disabledRules: settings?.disabledRules,
+        behavioralProfiles: settings?.behavioralProfiles,
+        useUserConfig: useConfig, configEnv, stateDir, runDir, spend, minutes, onWarning: warn,
         createFileTools, saved, maxTurns, signal, startedAt, protocol: values.protocol,
         secondLook: secondLookModel && {
           complete: secondLookModel.complete, retry: secondLookModel.retry, model: secondLookModel.label, thinking: secondLookModel.thinking,

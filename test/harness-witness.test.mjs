@@ -355,12 +355,13 @@ test('a builder that rejected the review and then keeps its code still finishes'
 });
 
 test('no witness check runs when no review is left for a repair', { skip }, async t => {
-  const reviewer = scripted([text(REJECT), text(REJECT), text(PASS)]);
+  const reviewer = scripted([text(REJECT), text(PASS)]);
   const { result, launches, checks } = await build(t, {
     replacesReview: false, reviewer: { complete: reviewer.complete, model: 'mock/reviewer' },
-    steps: [write(BUGGY), text('Done.'), write(PARTIAL), text('Fixed.'), write(FIXED), text('Fixed again.')],
+    steps: [write(BUGGY), text('Done.'), write(FIXED), text('Fixed.')],
   });
   assert.equal(result.outcome, 'finished', result.reason);
+  assert.equal(reviewer.contexts.length, 2);
   assert.equal(launches.length, 0);
   assert.match(checks[0].reason, /review limit/);
 });
@@ -497,6 +498,21 @@ test('the option comes before the user config, and --review-model keeps the revi
   assert.deepEqual(result.witness.models, ['flag/model']);
   assert.equal(result.reviewed, true);
   assert.equal(result.review_model, 'mock/reviewer');
+});
+
+test('harness --config selects both the witness and the internal profile bundle', { skip }, async t => {
+  const repo = setup(t);
+  useWitnessConfig(t, repo, 'env/model');
+  await installModels(t, repo, [{}]);
+  const path = join(repo.outer, 'session.yaml');
+  const missing = join(repo.outer, 'missing.json');
+  writeFileSync(path, `witness_models: [flag/model]\nmodel_profiles:\n  file: ${JSON.stringify(missing)}\n  context: example\n`);
+  const { code, stderr, result } = await runCli(t, repo, ['build', 'SPEC', '--config', path], {
+    builder: scripted([write(FIXED_ALL), text('Done.')]),
+  });
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(result.witness.models, ['flag/model']);
+  assert.match(stderr, /invalid or inaccessible model_profiles/);
 });
 
 test('the user config turns the check on with --use-user-config', { skip }, async t => {

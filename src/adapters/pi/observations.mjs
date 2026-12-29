@@ -2155,9 +2155,14 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
     return { kind: 'test_run', raw: rawText, summaryIsFinal: !umbrella, isMix: true, isMixCompile: rest[1] === 'compile' };
   }
   const pytest = pytestInvocation(rest);
-  if (pytest || DIRECT_TEST_RUNNERS.has(headBase)) {
+  // A project manager can run an unrelated executable named unittest.
+  const unittest = pytest ? null : pythonToolInvocation(rest, 'unittest', { moduleOnly: true });
+  if (unittest?.args.some(arg => /^(?:--help|-[vqfcb]*h.*)$/.test(arg))) {
+    return { kind: 'other', raw: rawText };
+  }
+  if (pytest || unittest || DIRECT_TEST_RUNNERS.has(headBase)) {
     // Reject invalid tokens for legacy parity
-    if ((pytest?.args ?? rest.slice(1)).every((t) => RE_SAFE_TOKEN.test(t) || t.includes(' '))) {
+    if (((pytest ?? unittest)?.args ?? rest.slice(1)).every((t) => RE_SAFE_TOKEN.test(t) || t.includes(' '))) {
       return { kind: 'test_run', raw: rawText, isPytest: Boolean(pytest) };
     }
   }
@@ -3304,11 +3309,13 @@ export function captureObservationsForEvent({
       command.trim() === tsContext.pendingEsmError.originalCommand,
   );
 
+  const pathInCheckout = !path || (cwd ? resolveInsideCheckout(cwd, path).ok : false);
+
   const needsGit =
     includeGit ||
     eventType === 'start' ||
     (eventType === 'tool_result' &&
-      ((['edit', 'write'].includes(tool) && !isError) ||
+      ((['edit', 'write'].includes(tool) && !isError && pathInCheckout) ||
         (tool === 'bash' && (isGitDiffCommand(command) || Boolean(cmdAnalysis) || Boolean(powerShellMix) || isPendingEsmRerun)))) ||
     (eventType === 'finish' && finishStatus === 'attempt' && (role === 'build' || role === 'review'));
 
@@ -3344,7 +3351,7 @@ export function captureObservationsForEvent({
   }
 
   if (eventType === 'tool_result' && cwd) {
-    if (tool === 'edit' && isError && path &&
+    if (tool === 'edit' && isError && path && pathInCheckout &&
         (RE_EDIT_MISMATCH.test(outputExcerpt) || RE_PI_DUPLICATE_EDIT.test(outputExcerpt))) {
       const cap = captureEditTarget(cwd, path, toolInput, outputExcerpt);
       if (cap.current) facts.current = cap.current;
@@ -3356,18 +3363,20 @@ export function captureObservationsForEvent({
       }
     }
 
-    if (tool === 'write' && !isError && path?.endsWith('.json')) {
+    if (tool === 'write' && !isError && pathInCheckout && path?.endsWith('.json')) {
       // Without an excerpt the detector already answers "unknown". Reporting a missing observation
       // here would also mark every other open expectation as unmeasured.
       const { excerpt } = captureFileExcerpt(cwd, path);
       // Detectors match an excerpt by the event's path, which can go through a link.
       if (excerpt) fileExcerpts.push({ ...excerpt, path });
-    } else if (['write', 'edit'].includes(tool) && !isError && path) {
+    } else if (['write', 'edit'].includes(tool) && !isError && path && pathInCheckout) {
       const excerpt = captureSourceEnd(cwd, path, tool === 'write' ? writtenContent : undefined);
       if (excerpt) fileExcerpts.push(excerpt);
     }
 
-    const missingPath = path ?? (tool === 'bash' ? RE_SHELL_MISSING_PATH.exec(outputExcerpt)?.[1] : null);
+    const missingPath = path
+      ? (pathInCheckout ? path : null)
+      : (tool === 'bash' ? RE_SHELL_MISSING_PATH.exec(outputExcerpt)?.[1] : null);
     if (isError && missingPath && RE_PATH_NOT_FOUND.test(outputExcerpt)) {
       const targetDir = dirname(missingPath);
       const normTargetDir = targetDir.replace(/\\/g, '/').replace(/^\.\//, '') || '.';
