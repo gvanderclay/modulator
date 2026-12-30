@@ -1235,7 +1235,8 @@ for (const [limit, passes] of [[0.75, 2], [0.60, 1]]) {
       assert.equal(result.reviewed, true);
       const prompt = reviewer.contexts[0].messages[0].content;
       assert.match(prompt, /final review pass/);
-      assert.match(prompt, /multiplies/);
+      assert.match(prompt, /independent follow-up audit/);
+      assert.doesNotMatch(prompt, /multiplies/);
     }
   });
 }

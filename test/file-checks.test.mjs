@@ -798,9 +798,12 @@ test('a sibling with no tests before the first edit cannot excuse the edited pro
   });
   await s.bash('cd a && pytest', { exitCode: 5, text: 'no tests ran in 0.01s' });
   await s.edit('b/app.py', 'value = 1');
-  assert.equal((await s.finish()).refused, true);
-  await s.bash('cd b && pytest');
-  assert.equal((await s.finish()).accepted, true);
+  const refused = await s.finish();
+  assert.equal(refused.refused, true);
+  assert.deepEqual(refused.ruleIds, ['python-pytest-before-finish']);
+  await s.bash('cd b && pytest test_app.py', { text: '1 passed in 0.01s\n' });
+  const checked = await s.finish();
+  assert.equal(checked.accepted, true, checked.reason);
 });
 
 test('a missing checker in one sibling cannot excuse another project', async t => {

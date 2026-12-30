@@ -3075,8 +3075,12 @@ test('second look: repaired findings reopen when the rejected change is restored
 });
 
 // node --test --test-name-pattern='earlier rejected revision' test/v2-e2e.test.mjs
-test('second look: restoring an earlier rejected revision reopens its own findings', async t => {
+test('second look: restoring an earlier rejected revision reopens its own findings when no reviews remain', async t => {
   const { reviews, looks, finishes } = await buildWithLook(t, {
+    files: { '.modulator/config.json': JSON.stringify({
+      schema_version: 'pathguided-modulator-config/v2',
+      budgets: { retries: { max_review_passes_per_session: 3 } },
+    }) },
     reviewers: { reviews: [
       { verdict: 'needs-fix', findings: [{ severity: 'blocking', summary: 'Route should be private' }] },
       { verdict: 'needs-fix', findings: [{ severity: 'blocking', summary: 'Route needs a version' }] },
