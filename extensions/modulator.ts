@@ -34,6 +34,8 @@ import {
 	checkoutRoot,
 	createPiAdapter,
 	createPiHookController,
+	formatContradictoryEvidenceAuditBlock,
+	inspectModifiedHeadTestFiles,
 	isChangedInGit,
 	isPathOutsideCheckout,
 	sha256Prefixed,
@@ -75,7 +77,13 @@ import { createEngine } from "../src/core/index.mjs";
 import { EDIT_TOOLS, RE_SOURCE_FILE } from "../src/detectors/helpers.mjs";
 import { createDefaultRegistry } from "../src/detectors/index.mjs";
 import { createModulatorSession } from "../src/engine.mjs";
-import { checkProtocolArtifact } from "../src/junior-protocol.mjs";
+import {
+	checkProtocolArtifact,
+	evaluateReconstructedObligationGate,
+	formatCertificationAuditBlock,
+	formatObligationEvidenceAuditBlock,
+	reconstructVerificationLedger,
+} from "../src/junior-protocol.mjs";
 import {
 	createRecordStore,
 	createTrustStore,
@@ -104,7 +112,7 @@ const VALID_V1_ROLES: readonly V1Role[] = ["ambient", "build", "review", "off"];
 const VALID_V2_ROLES: readonly V2Role[] = ["chat", "build", "review"];
 const VALID_V2_MODES: readonly V2Mode[] = ["active", "silent", "off"];
 const REGULAR_REVIEWS = 2;
-const REVIEW_LIMIT = REGULAR_REVIEWS + 1;
+const REVIEW_LIMIT = REGULAR_REVIEWS + 2;
 
 // Only the shipped Pi review gets a repair pass. Keep the limits and digests of team packs intact.
 function reserveRepairReview(packs: any[]): string | null {
@@ -363,7 +371,12 @@ function userMessages(ctx: ExtensionContext, forQuote: boolean): string[] {
 }
 
 /** What the change was asked to do. Never shortened: a partial spec would read as the whole one. */
-function buildReviewTask(spec: AttachedSpec | null, ctx: ExtensionContext, pendingPrompt?: string): string {
+function buildReviewTask(
+	spec: AttachedSpec | null,
+	ctx: ExtensionContext,
+	pendingPrompt?: string,
+	auditBlock = "",
+): string {
 	const messages = userMessages(ctx, false);
 	// Pi records the triggering user message after before_agent_start returns.
 	if (pendingPrompt) messages.push(userMessageText(pendingPrompt, false));
@@ -373,6 +386,7 @@ function buildReviewTask(spec: AttachedSpec | null, ctx: ExtensionContext, pendi
 			"The user's messages in this session, oldest first. Later messages can change earlier ones, and some can be about other work.",
 			...messages.map((text) => `<user_message>\n${text}\n</user_message>`),
 		].join("\n"),
+		auditBlock || null,
 	].filter(Boolean).join("\n\n");
 }
 
@@ -590,9 +604,23 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		let restoreRoleThinking: (() => void) | null = null;
 		let explicitModelSuffix = false;
 		let explicitReviewLevel = false;
-		// Requirements of the matrix recorded for the current build; a certification must cover them and their edge cases.
+		// Requirements of the matrix recorded for the current build; initial `v0` obligations are preserved across later matrix revisions.
 		let v2MatrixIds: string[] = [];
 		let v2MatrixRows: any[] = [];
+		let v2InitialMatrixRows: any[] = [];
+		let v2ReconciledObligations: any[] = [];
+		let v2ReconciledBaselineTests: { test_file: string; spec_quote: string; diffDigest: string }[] = [];
+		let v2LastCertification: any = null;
+		let v2ReconstructedGateRefused = false;
+		const resetV2ObligationLedger = () => {
+			v2MatrixIds = [];
+			v2MatrixRows = [];
+			v2InitialMatrixRows = [];
+			v2ReconciledObligations = [];
+			v2ReconciledBaselineTests = [];
+			v2LastCertification = null;
+			v2ReconstructedGateRefused = false;
+		};
 		let previousReviewPasses = 0;
 		let v2Settings: ReturnType<typeof resolveSessionConfig> | null = null;
 		let v2BuildDisabledRules: string[] | undefined;
@@ -900,7 +928,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				: ["--modulator-role build", "--modulator-no-review"];
 			const reviews = canSelfReview();
 			warn(ctx, `modulator: the build checks are off in chat. Use ${build} to turn them on${
-				reviews ? `; it can also run two self-reviews and a third to check a repair, billed by your provider, unless you use ${noReview}` : ""}.`);
+				reviews ? `; it can also run two self-reviews and up to two more to check repairs, billed by your provider, unless you use ${noReview}` : ""}.`);
 			pi.appendEntry(CHAT_NOTICE_ENTRY, { reviews });
 		};
 
@@ -912,7 +940,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			const told = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" &&
 				entry.customType === CHAT_NOTICE_ENTRY && (entry.data as { reviews?: boolean })?.reviews);
 			if (told || wasShown(ctx, "review")) return;
-			showLine(activityLine("this build can run two self-reviews and a third to check a repair. Your provider bills each review. Use /modulator review-off to skip reviews"), { once: "review" });
+			showLine(activityLine("this build can run two self-reviews and up to two more to check repairs. Your provider bills each review. Use /modulator review-off to skip reviews"), { once: "review" });
 		};
 
 		/** Tell the user once in each new session that Modulator runs, and how to start. */
@@ -1063,6 +1091,49 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			});
 			const reviewModel = getReviewModel();
 			const reviewer = reviewModel ? splitThinking(reviewModel) : null;
+			const currentReviewAuditBlock = (reviewParams?: any) => {
+				const currentModelLabel = formatModelLabel(ctx.model);
+				const blocks: string[] = [];
+				if (isGuardEnabled("immutable-obligation-ledger", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const evidence = v2Controller?.getState?.()?.verificationEvidence;
+					const ledger = reconstructVerificationLedger({
+						initialMatrixRows: v2InitialMatrixRows,
+						currentMatrixRows: v2MatrixRows,
+						reconciledObligations: v2ReconciledObligations,
+						cwd: ctx.cwd,
+						workbenchDir: evidence?.workbenchDir ?? null,
+						passingCommands: evidence?.passingCommands ?? [],
+						passingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
+						editedPaths: evidence?.editedPaths ?? [],
+					});
+					const obBlock = formatObligationEvidenceAuditBlock(ledger, {
+						certification: v2LastCertification,
+						cwd: ctx.cwd,
+					});
+					if (obBlock) blocks.push(obBlock);
+				} else if (isGuardEnabled("certification-semantic-audit", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const certBlock = formatCertificationAuditBlock(v2LastCertification, v2MatrixRows, ctx.cwd);
+					if (certBlock) blocks.push(certBlock);
+				}
+				if (isGuardEnabled("contradictory-evidence-ledger", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const ceSnapshot = v2Controller?.evaluateContradictoryEvidence?.({
+						remainingGaps: reviewParams?.remainingGaps ?? null,
+						reconciledTestFiles: v2ReconciledBaselineTests,
+					});
+					const ceBlock = formatContradictoryEvidenceAuditBlock(ceSnapshot);
+					if (ceBlock) blocks.push(ceBlock);
+				}
+				return blocks.join("\n\n");
+			};
 			const runReview = options.reviewRunner ?? ((params: any) => {
 				const buildThinking = pi.getThinkingLevel();
 				return runPiSubsessionReview({
@@ -1074,7 +1145,8 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						resolveWorkloadThinking(formatModelLabel(model), "review", buildThinking, {
 							explicitThinking: reviewer?.thinking ?? null,
 						}).thinking,
-					stateDir, recordsDir, eventsDir, modelProfiles, task: buildReviewTask(activeSpec, ctx),
+					stateDir, recordsDir, eventsDir, modelProfiles,
+					task: buildReviewTask(activeSpec, ctx, undefined, currentReviewAuditBlock(params)),
 				});
 			});
 			const reviewRunner = (params: any) => {
@@ -1355,6 +1427,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				secondLookRunner,
 				witness,
 				specVerifier,
+				getSpecPath: v2ReviewDepth > 0 ? null : () => activeSpec?.realPath ?? activeSpec?.path ?? null,
 				// The isolated reviewer of a build gets its context from that build.
 				reviewBrief: v2ReviewDepth > 0 ? null : () => buildReviewBrief({
 					cwd: ctx.cwd, specPath: activeSpec?.path, specFailed: Boolean(specError),
@@ -1647,8 +1720,22 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					let rows = "";
 					let matrixIds = v2MatrixIds;
 					let matrixRows = v2MatrixRows;
+					let reconciliations = v2ReconciledObligations;
+					let certification = v2LastCertification;
+					const modelLabel = formatModelLabel(lastCtx.model);
+					const disabledRules = v2BuildDisabledRules ?? v2Settings?.disabledRules ?? options.disabledRules ?? [];
+					const immutableEnabled = isGuardEnabled("immutable-obligation-ledger", {
+						model: modelLabel,
+						disabledRules,
+					});
+					const contradictoryEnabled = isGuardEnabled("contradictory-evidence-ledger", {
+						model: modelLabel,
+						disabledRules,
+					});
+					let baselineTestRecs = v2ReconciledBaselineTests;
 					if (params.kind !== "plan") {
-						const evidence = v2Controller?.getState?.()?.verificationEvidence;
+						const controllerState = v2Controller?.getState?.();
+						const evidence = controllerState?.verificationEvidence;
 						const check = checkProtocolArtifact(
 							params.kind,
 							params.payload,
@@ -1656,12 +1743,27 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 								? {
 									matrixIds: v2MatrixIds,
 									matrixRows: v2MatrixRows,
+									initialMatrixRows: v2InitialMatrixRows,
+									specText: activeSpec?.markdown ?? null,
 									cwd: lastCtx.cwd,
+									workbenchDir: evidence?.workbenchDir ?? null,
 									observedPassingCommands: evidence?.passingCommands ?? [],
 									observedPassingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
 									hasEditedFile: Boolean(evidence?.hasEditedFile),
+									enforceImmutableObligations: immutableEnabled,
+									enforceTypedEvidence: immutableEnabled,
+									modifiedHeadTestFiles: contradictoryEnabled
+										? inspectModifiedHeadTestFiles(lastCtx.cwd, {
+											baseRef: controllerState?.reviewBaseSha ?? "HEAD",
+										})
+										: null,
 								}
-								: { matrixIds: v2MatrixIds },
+								: {
+									matrixIds: v2MatrixIds,
+									initialMatrixRows: v2InitialMatrixRows,
+									specText: activeSpec?.markdown ?? null,
+									enforceImmutableObligations: immutableEnabled,
+								},
 						);
 						if (!check.ok) {
 							return {
@@ -1673,8 +1775,15 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						text = JSON.stringify(check.value, null, 2);
 						rows = ` (${check.requirementIds.length} requirements)`;
 						if (params.kind === "matrix") {
+							certification = null;
+							baselineTestRecs = [];
 							matrixIds = check.requirementIds;
 							matrixRows = Array.isArray(check.value?.requirements) ? check.value.requirements : [];
+							reconciliations = check.reconciliations ?? [];
+						}
+						if (params.kind === "certification") {
+							certification = check.value;
+							baselineTestRecs = check.baselineTestReconciliations ?? [];
 						}
 					}
 					const scratch = getScratchDir(lastCtx, "modulator-v2-scratch");
@@ -1687,6 +1796,12 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					writeFileSync(outPath, `${text}\n`, { flag: "wx", mode: 0o600 });
 					v2MatrixIds = matrixIds;
 					v2MatrixRows = matrixRows;
+					if (params.kind === "matrix" && v2InitialMatrixRows.length === 0) {
+						v2InitialMatrixRows = structuredClone(matrixRows);
+					}
+					v2ReconciledObligations = reconciliations;
+					v2ReconciledBaselineTests = baselineTestRecs;
+					v2LastCertification = certification;
 					return {
 						content: [
 							{
@@ -1757,6 +1872,39 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						};
 					}
 
+					if (v2Mode === "active" && lastCtx && !v2ReconstructedGateRefused) {
+						const modelLabel = formatModelLabel(lastCtx.model);
+						const disabledRules = v2BuildDisabledRules ?? v2Settings?.disabledRules ?? options.disabledRules ?? [];
+						if (isGuardEnabled("reconstructed-verification-evidence", { model: modelLabel, disabledRules })) {
+							const evidence = v2Controller?.getState?.()?.verificationEvidence;
+							const ledger = reconstructVerificationLedger({
+								initialMatrixRows: v2InitialMatrixRows,
+								currentMatrixRows: v2MatrixRows,
+								reconciledObligations: v2ReconciledObligations,
+								cwd: lastCtx.cwd,
+								workbenchDir: evidence?.workbenchDir ?? null,
+								passingCommands: evidence?.passingCommands ?? [],
+								passingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
+								editedPaths: evidence?.editedPaths ?? [],
+							});
+							const gate = evaluateReconstructedObligationGate(ledger, {
+								hasEditedFile: Boolean(evidence?.hasEditedFile),
+							});
+							if (!gate.ok) {
+								v2ReconstructedGateRefused = true;
+								return {
+									content: [{ type: "text", text: gate.reason! }],
+									details: {
+										ok: false,
+										refused: true,
+										ruleIds: ["reconstructed-verification-evidence"],
+									},
+									isError: true,
+								};
+							}
+						}
+					}
+
 					const reviewBrief = buildReviewBriefFromBuildParams(params);
 					// A review can take many minutes. These updates show the user, and a program that reads
 					// Pi's events, that it is still working. The model does not get them.
@@ -1773,6 +1921,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 								review_brief: reviewBrief,
 								fixed_findings: params.fixed_findings,
 								rejected_findings: params.rejected_findings,
+								reconciled_baseline_tests: v2ReconciledBaselineTests,
 								// Prompt framing and generated labels are not user requirements.
 								requirements: params.rejected_findings?.length
 									? [activeSpec?.markdown, ...(lastCtx ? userMessages(lastCtx, true) : [])]
@@ -1813,8 +1962,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					v2FinishAccepted = true;
 					const rejected = result.rejectedFindings ?? [];
 					const fixed = result.reportedFixes ?? [];
-					v2MatrixIds = [];
-					v2MatrixRows = [];
+					resetV2ObligationLedger();
 					return {
 						content: [{
 							type: "text",
@@ -2042,8 +2190,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				return Array.isArray(keys) ? keys : [];
 			}));
 			previousReviewPasses = 0;
-			v2MatrixIds = [];
-			v2MatrixRows = [];
+			resetV2ObligationLedger();
 			v2RecordsWarned = false;
 			lastCtx = ctx;
 			const rawEngine = readTextFlag(pi, "modulator-engine").toLowerCase();
@@ -2170,8 +2317,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				if (engineKind === "v2") {
 					v2Role = targetRole;
 					v2FinishAccepted = false;
-					v2MatrixIds = [];
-					v2MatrixRows = [];
+					resetV2ObligationLedger();
 					await v2Controller?.onInput({ text }, ctx);
 					if (v2BuildDisabledRules) refreshV2ExplainForModel(ctx);
 					syncRoleThinking(ctx);
@@ -2653,8 +2799,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				if (verb === "spec") {
 					const rawSpecPath = rest.join(" ").trim();
 					if (!rawSpecPath) {
-						v2MatrixIds = [];
-						v2MatrixRows = [];
+						resetV2ObligationLedger();
 						activeSpec = null;
 						specError = null;
 						if (engineKind === "v1") rebuildV1Session(ctx);
@@ -2664,8 +2809,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					}
 					const ok = await loadSpecFile(ctx, rawSpecPath);
 					if (ok && activeSpec) {
-						v2MatrixIds = [];
-						v2MatrixRows = [];
+						resetV2ObligationLedger();
 						if (engineKind === "v1") rebuildV1Session(ctx);
 						else showStatus(ctx);
 						const warnNote = activeSpec.warnings?.length
@@ -2687,12 +2831,10 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				) {
 					if ((verb === "build" || verb === "review") && rest.length > 0) {
 						if (await loadSpecFile(ctx, rest.join(" "))) {
-							v2MatrixIds = [];
-							v2MatrixRows = [];
+							resetV2ObligationLedger();
 						}
 					} else if (verb === "build") {
-						v2MatrixIds = [];
-						v2MatrixRows = [];
+						resetV2ObligationLedger();
 					}
 					if (engineKind === "v2") {
 						v2Role = verb === "ambient" ? "chat" : verb;

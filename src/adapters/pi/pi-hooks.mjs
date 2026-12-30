@@ -5,24 +5,11 @@
 // with adapter-captured observations, delivers Engine decisions through the Pi adapter,
 // and reports actual delivery outcomes back to `engine.reportDelivery(...)`.
 
-import { createHash } from 'node:crypto';
-import {
-  appendFileSync,
-  closeSync,
-  constants,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-} from 'node:fs';
-import { join, resolve } from 'node:path';
+import { lstatSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { stackFileFacts } from '../stack-signals.mjs';
 import { frameworkFacts } from '../framework-context.mjs';
-import { canonicalizeRepoPath, withStoreLock } from '../../packs/local-files.mjs';
+import { canonicalizeRepoPath } from '../../packs/local-files.mjs';
 import {
   ISOLATED_REVIEW_PHASE,
   ROLE_SET,
@@ -104,6 +91,8 @@ import {
   buildWorkbenchFalsificationNote,
   provisionWorkbenchDir,
 } from './workbench-falsifier.mjs';
+import { createLateSpecRecallTracker } from './late-spec-recall.mjs';
+import { createContradictoryEvidenceTracker } from './contradictory-evidence.mjs';
 
 const MAX_GUARD_NOTES = 4; // In a session, for each guard.
 /** Built-in guards that compare the text before and after an edit, in the order of their notes. */
@@ -150,182 +139,11 @@ const MAX_CUT_OFF_CONTINUATIONS = 2; // Per session. Each one is an extra paid r
 // Pi reports a stopped command only as the last line of an error without an exit code.
 const RE_COMMAND_TIMED_OUT = /(?:^|\n)Command timed out after [\d.]+ seconds(?:\. The shell exited with code [^\n]*)?$/;
 
-/**
- * Compute a collision-free, cross-platform-safe filename for a session's live v2 events JSONL,
- * mirroring `safeSessionFileName` in `src/packs/record-store.mjs`.
- */
-export function safeSessionEventsFileName(sessionId) {
-  if (typeof sessionId !== 'string' || !RE_SESSION_ID.test(sessionId)) {
-    throw new TypeError('Invalid sessionId');
-  }
-  const encode = /[A-Z:]/.test(sessionId) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/.test(sessionId);
-  const base = encode ? `~${createHash('sha256').update(sessionId).digest('hex')}` : sessionId;
-  return `${base}.events.jsonl`;
-}
-
-/**
- * Default live v2 events directory inside the out-of-repo state directory.
- */
-export function defaultEventsDir(stateDir) {
-  return join(resolve(stateDir), 'events');
-}
-
-function assertEventsDirOutsideCheckout(eventsDir, repoPath) {
-  if (!repoPath) return;
-  const absRepo = resolve(repoPath);
-  const gitRoot = checkoutRoot(absRepo);
-  if (!isPathOutsideCheckout(eventsDir, absRepo) || !isPathOutsideCheckout(eventsDir, gitRoot)) {
-    throw new Error(`Refused event storage inside repository checkout (${gitRoot}): ${eventsDir}`);
-  }
-}
-
-function checkPrivateRegularFile(targetPath) {
-  const stat = lstatSync(targetPath, { throwIfNoEntry: false });
-  if (stat && (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid()))) {
-    throw new Error(`Expected a regular event file without symlinks or additional hard links at ${targetPath}`);
-  }
-  return stat;
-}
-
-/**
- * Create a local JSONL store for live v2 `ModulatorEvent` objects strictly outside the
- * repository checkout (`<stateDir>/events/<safeSessionId>.events.jsonl`).
- * Rejects paths inside the repository checkout fail-closed.
- */
-export function createPiEventStore({ stateDir, eventsDir = null, repoPath = process.cwd() } = {}) {
-  const resolvedEventsDir = eventsDir
-    ? resolve(eventsDir)
-    : stateDir
-      ? defaultEventsDir(stateDir)
-      : null;
-  if (!resolvedEventsDir) {
-    throw new TypeError('createPiEventStore requires stateDir or eventsDir');
-  }
-  const resolvedStateDir = stateDir ? resolve(stateDir) : resolve(resolvedEventsDir, '..');
-  assertEventsDirOutsideCheckout(resolvedEventsDir, repoPath);
-  const location = canonicalizeRepoPath(resolvedEventsDir);
-  const checkLocation = () => {
-    const stat = lstatSync(resolvedEventsDir, { throwIfNoEntry: false });
-    if (canonicalizeRepoPath(resolvedEventsDir) !== location ||
-        (stat && (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))))) {
-      throw new Error('Expected a private events directory without symlinks (mode 0700)');
-    }
-  };
-  checkLocation();
-
-  function filePathForSession(sessionId) {
-    return join(resolvedEventsDir, safeSessionEventsFileName(sessionId));
-  }
-
-  function readFileEvents(filePath, expectedSessionId = null) {
-    checkLocation();
-    const stat = checkPrivateRegularFile(filePath);
-    if (!stat) return [];
-    const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    let raw;
-    try {
-      const opened = fstatSync(fd);
-      if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1 || !opened.isFile()) {
-        throw new Error('Event file changed while opening');
-      }
-      raw = readFileSync(fd, 'utf8');
-    } finally {
-      closeSync(fd);
-    }
-    if (raw && !raw.endsWith('\n')) throw new Error('Incomplete event log');
-    const out = [];
-    for (const [idx, line] of raw.split('\n').entries()) {
-      if (!line.trim()) continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        throw new Error(`Invalid JSON in event log ${filePath} line ${idx + 1}`);
-      }
-      const check = validateEvent(parsed);
-      if (!check.ok) {
-        throw new Error(`Invalid v2 event in ${filePath} line ${idx + 1}: ${check.errors.join('; ')}`);
-      }
-      if (expectedSessionId !== null && parsed.session_id !== expectedSessionId) {
-        throw new Error(`Session mismatch in event log ${filePath} line ${idx + 1}`);
-      }
-      if (filePathForSession(parsed.session_id) !== filePath || (out.length && parsed.seq <= out.at(-1).seq)) {
-        throw new Error('Invalid event session or sequence');
-      }
-      out.push(parsed);
-    }
-    return out;
-  }
-
-  const cursors = new Map();
-  function nextSequence(sessionId) {
-    checkLocation();
-    const path = filePathForSession(sessionId);
-    const stat = checkPrivateRegularFile(path);
-    const cached = cursors.get(sessionId);
-    if (stat && cached && stat.dev === cached.dev && stat.ino === cached.ino && stat.size === cached.size) {
-      return cached.next;
-    }
-    return (readFileEvents(path, sessionId).at(-1)?.seq ?? -1) + 1;
-  }
-
-  return {
-    stateDir: resolvedStateDir,
-    eventsDir: resolvedEventsDir,
-    filePathForSession,
-    nextSequence,
-
-    write(event) {
-      checkLocation();
-      const check = validateEvent(event);
-      if (!check.ok) {
-        throw new Error(`Refused to persist invalid v2 event:\n- ${check.errors.join('\n- ')}`);
-      }
-      mkdirSync(resolvedEventsDir, { recursive: true, mode: 0o700 });
-      checkLocation();
-      const target = filePathForSession(event.session_id);
-      return withStoreLock(target + '.lock', () => {
-        if (event.seq < nextSequence(event.session_id)) throw new Error('Stale event sequence');
-        const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
-        const fd = openSync(target, flags, 0o600);
-        try {
-          const stat = fstatSync(fd);
-          const current = checkPrivateRegularFile(target);
-          if (!stat.isFile() || stat.nlink !== 1 || current?.dev !== stat.dev || current.ino !== stat.ino) {
-            throw new Error(`Unsafe event file at ${target}`);
-          }
-          if (stat.mode & 0o077) fchmodSync(fd, 0o600);
-          const line = JSON.stringify(event) + '\n';
-          appendFileSync(fd, line);
-          cursors.set(event.session_id, {
-            next: event.seq + 1, dev: stat.dev, ino: stat.ino, size: stat.size + Buffer.byteLength(line),
-          });
-        } finally {
-          closeSync(fd);
-        }
-        return target;
-      });
-    },
-
-    readSession(sessionId) {
-      return readFileEvents(filePathForSession(sessionId), sessionId);
-    },
-
-    readAll() {
-      checkLocation();
-      if (!existsSync(resolvedEventsDir)) return [];
-      const files = readdirSync(resolvedEventsDir)
-        .filter((f) => f.endsWith('.events.jsonl'))
-        .sort()
-        .map((f) => join(resolvedEventsDir, f));
-      const all = [];
-      for (const file of files) {
-        for (const event of readFileEvents(file)) all.push(event);
-      }
-      return all;
-    },
-  };
-}
+export {
+  createPiEventStore,
+  defaultEventsDir,
+  safeSessionEventsFileName,
+} from './event-store.mjs';
 
 const START_MESSAGE_TYPE = 'modulator-start';
 
@@ -573,6 +391,8 @@ export function createPiHookController({
   witness = null,
   // Opt-in spec-first executable finish verifier: { mode, modelReference, prepare(params), evaluate(prepared, params), replay(held, params) }.
   specVerifier = null,
+  getSpecPath = null,
+  lateSpecRecallThresholds = null,
   workbenchDir: explicitWorkbenchDir = null,
   scratchDir: controllerScratchDir = null,
   disabledRules = [], // Also turns off built-in guards, see `config/builtin-guards.mjs`.
@@ -684,6 +504,13 @@ export function createPiHookController({
   const rothermelLastCheckedContent = new Map();
   const rothermelVerifiedTests = new Set();
   let rothermelRefusals = 0;
+  const lateSpecRecall = createLateSpecRecallTracker({
+    getSpecPath,
+    ...(lateSpecRecallThresholds ?? {}),
+  });
+  const contradictoryEvidence = createContradictoryEvidenceTracker();
+  const evidenceRevision = git => git?.diff_sha256 ??
+    (git?.dirty === false && git.head_sha ? sha256Prefixed(git.head_sha) : null);
 
   // Observed passing shell commands for deterministic evidence-linked certification checks.
   const observedPassingCommands = new Set();
@@ -1064,7 +891,7 @@ export function createPiHookController({
       watchStacks();
       const facts = {};
       captureStackObservations({
-        cwd: sessionCwd, eventType: 'start', ...stackSession.contexts(), facts, missing: [], testRuns: [],
+        cwd: sessionCwd, disabledRules: roleDisabledRules(), eventType: 'start', ...stackSession.contexts(), facts, missing: [], testRuns: [],
       });
       noteUntrackedStacks(facts);
     }
@@ -1154,6 +981,8 @@ export function createPiHookController({
     rothermelLastCheckedContent.clear();
     rothermelVerifiedTests.clear();
     rothermelRefusals = 0;
+    lateSpecRecall.reset();
+    contradictoryEvidence.reset();
     observedPassingCommands.clear();
     observedPassingCommandsSinceLastEdit.clear();
     hasEditedFile = false;
@@ -1296,6 +1125,7 @@ export function createPiHookController({
     adapter.forgetStartRules(sessionId, compactedReminders);
     startedRoles.clear();
     postCompactionWorkbench = workbenchEnabled() ? { anchored: hasWorkbenchManifest(context) } : null;
+    lateSpecRecall.onCompaction();
   }
 
   /**
@@ -1356,6 +1186,15 @@ export function createPiHookController({
       }
 
       const { git } = event.observations ?? {};
+      if (Array.isArray(event.observations?.test_runs) && event.observations.test_runs.length > 0) {
+        contradictoryEvidence.observeTestRuns({
+          testRuns: event.observations.test_runs,
+          turn: event.turn ?? turn,
+          seq: event.seq,
+          gitRevision: evidenceRevision(git),
+          outputExcerpt: event.output_excerpt ?? '',
+        });
+      }
       if (git?.diff_sha256 && git.diff_read_sha256 === git.diff_sha256 && git.diff_sha256 === current?.diff_sha256) {
         readCurrentDiff = true;
       }
@@ -1604,7 +1443,7 @@ export function createPiHookController({
       callIndex: callIdx,
       turnCallCount: turnCount,
       startedAtMs: clock(),
-      startDigests: stackSession.beforeCall(sessionCwd, toolName, readable, hostTool === 'powershell'),
+      startDigests: stackSession.beforeCall(sessionCwd, toolName, readable, hostTool === 'powershell', { headPackageLock: guardOn('head-package-gate-lock') }),
       prevEditContent,
     });
 
@@ -1665,7 +1504,7 @@ export function createPiHookController({
         tracked.path = extractPathFromInput(deliveryCtx.toolInput, sessionCwd);
         tracked.command = extractCommandFromInput(toolName, deliveryCtx.toolInput);
         const updated = readableCommand(hostTool, tracked.command);
-        tracked.startDigests = stackSession.beforeCall(sessionCwd, toolName, updated, hostTool === 'powershell');
+        tracked.startDigests = stackSession.beforeCall(sessionCwd, toolName, updated, hostTool === 'powershell', { headPackageLock: guardOn('head-package-gate-lock') });
       }
       // Transformed input already passed adapter.runApprovalCheck inside applyDecision.
       return undefined;
@@ -1746,6 +1585,7 @@ export function createPiHookController({
 
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
+      disabledRules: roleDisabledRules(),
       eventType: 'tool_result',
       role,
       tool: toolName,
@@ -1825,6 +1665,13 @@ export function createPiHookController({
     const { decision, outcomes } = await evaluateAndDeliver(v2Event, deliveryCtx, false);
 
     if (!cancelled && !timedOut && Array.isArray(observations.test_runs)) {
+      contradictoryEvidence.observeTestRuns({
+        testRuns: observations.test_runs,
+        turn,
+        seq: v2Event.seq,
+        gitRevision: evidenceRevision(observations.git),
+        outputExcerpt: outputSummary.output_excerpt ?? '',
+      });
       for (const tr of observations.test_runs) {
         if (typeof tr?.command !== 'string' || tr.passed == null) continue;
         const key = testCheckKey(tr.command);
@@ -1847,6 +1694,18 @@ export function createPiHookController({
     const inCheckout = Boolean(pathVal && resolveInsideCheckout(sessionCwd, pathVal).ok);
     const directEdit = succeeded && (toolName === 'edit' || toolName === 'write') && inCheckout;
     const shellPassed = succeeded && shellCommand && checked.exitCode === 0;
+    if (role === 'build' && currentMode === 'active' && succeeded) {
+      lateSpecRecall.observeToolResult({
+        cwd: sessionCwd,
+        turn,
+        toolName,
+        pathVal,
+        command: shellPassed ? (checked.command ?? rawCommand ?? null) : null,
+        directEdit,
+        shellEdited: tail !== null,
+        workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? null,
+      });
+    }
     if (tail !== null || directEdit) {
       hasEditedFile = true;
       observedPassingCommandsSinceLastEdit.clear();
@@ -1959,10 +1818,10 @@ export function createPiHookController({
       !timedOut
     ) {
       const testRuns = Array.isArray(observations.test_runs) ? observations.test_runs : [];
-      // Test observations also include standalone typechecks and lint commands.
+      // Test observations also include Mix compilation, typechecks and lint commands.
       const ranTests = passed => testRuns.some(tr => tr.passed === passed &&
         analyzeVerificationCommand(tr.command, { cwd: sessionCwd })?.testRunSegments.some(
-          run => run.kind === 'test_run' && !['lint', 'typecheck'].includes(run.scriptName),
+          run => run.kind === 'test_run' && !run.isMixCompile && !['lint', 'typecheck'].includes(run.scriptName),
         ));
       if (isError && rawText) {
         addGuardNote(allNotes, 'ochiai-failing-test-triage', () => ranTests(false) &&
@@ -1994,6 +1853,10 @@ export function createPiHookController({
           return buildWorkbenchFalsificationNote({
             cwd: sessionCwd, workbenchDir: getWorkbenchDir(), includeManifest: !afterCompaction,
           });
+        });
+        addGuardNote(allNotes, 'late-spec-recall', () => {
+          if (!ranTests(true)) return null;
+          return lateSpecRecall.evaluatePostGreen({ cwd: sessionCwd, turn });
         });
       }
       for (const tr of testRuns) {
@@ -2167,8 +2030,10 @@ export function createPiHookController({
             if (snap != null) rothermelLastCheckedContent.set(rel, snap);
           }
           rothermelEditedSinceCheck.clear();
-          if (cls.isFullSuite) rothermelVerifiedTests.add('__FULL__');
-          else for (const tp of cls.testPaths) rothermelVerifiedTests.add(tp);
+          for (const tool of cls.fullSuites ?? []) {
+            rothermelVerifiedTests.add(tool === 'pytest' || tool === 'unittest' ? '__PYTHON_FULL__' : '__FULL__');
+          }
+          for (const tp of cls.testPaths) rothermelVerifiedTests.add(tp);
         }
       }
     }
@@ -2341,6 +2206,19 @@ export function createPiHookController({
         verifiedTestFiles: rothermelVerifiedTests,
       });
     }
+    let lateSpecRecallReason;
+    if (
+      !rothermelReason &&
+      guardOn('late-spec-recall') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      lateSpecRecallReason = lateSpecRecall.evaluateFinishHold({
+        cwd: sessionCwd,
+        turn,
+      });
+    }
 
     const retiredTestChecks =
       role === 'build' && observedFailedTestCommands.size > 0
@@ -2351,10 +2229,33 @@ export function createPiHookController({
           })
         : [];
 
+    let contradictoryEvidenceReason, ceSnapshot;
+    if (
+      !rothermelReason &&
+      !lateSpecRecallReason &&
+      guardOn('contradictory-evidence-ledger') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      const preFinishGit = captureGitObservation(sessionCwd, {
+        disabledRules: roleDisabledRules(),
+      }).git;
+      ceSnapshot = contradictoryEvidence.evaluate({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        currentRevision: evidenceRevision(preFinishGit),
+        reconciledTestFiles: event.reconciled_baseline_tests ?? [],
+        retiredChecks: retiredTestChecks,
+      });
+      contradictoryEvidenceReason = contradictoryEvidence.evaluateFinishHold(ceSnapshot, { preview: true });
+    }
+
     // Witnesses come from another model and from running code, so a review by the build's own model adds little.
     const witnessReplacesReview = Boolean(witness?.replacesReview) && allowsExtraChecks();
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
+      disabledRules: roleDisabledRules(),
       eventType: 'finish',
       role,
       finishStatus: 'attempt',
@@ -2363,7 +2264,7 @@ export function createPiHookController({
       diffReads,
       extraFacts: {
         ...(event.review_brief ? { review_brief: event.review_brief } : {}),
-        ...(!adapter.getAllowReviewCalls() || witnessReplacesReview || rothermelReason ? { reviews_disabled: true } : {}),
+        ...(!adapter.getAllowReviewCalls() || witnessReplacesReview || rothermelReason || lateSpecRecallReason || contradictoryEvidenceReason ? { reviews_disabled: true } : {}),
         ...(retiredTestChecks.length > 0 ? { retired_test_checks: retiredTestChecks } : {}),
         session_folder: sessionFolder(),
         ...shellFact(),
@@ -2408,11 +2309,13 @@ export function createPiHookController({
     const answer = pendingReview
       ? answerOpenReview(pendingReview, event, git, message => { reviewNotice = message; })
       : null;
+    // The full audit omits oversized checklists but still follows a repair.
+    const required = pendingReview ? findingsToAnswer(pendingReview.result) : [];
+    const hasRepairs = answer?.reportedFixes?.some(number => required.includes(number)) ?? false;
     if (role === 'build' && repairReview && reviewRound >= repairReview.after) {
-      const required = pendingReview ? findingsToAnswer(pendingReview.result) : [];
       observations.facts = {
         ...observations.facts,
-        ...(answer?.reportedFixes?.some(number => required.includes(number))
+        ...(hasRepairs
           ? { reserved_review_pack: repairReview.packDigest }
           : { review_limit_reached: true }),
       };
@@ -2445,10 +2348,14 @@ export function createPiHookController({
     const deliveryCtx = adapter.createDeliveryContext({
       signal: event.signal ?? ctx.signal ?? null,
       finishEnds: event.finish_ends === true,
+      hasRepairs,
       priorReviewFindings: answer?.reportedFixes?.length ? priorRepairFindings(pendingReview.result, answer.reportedFixes) : [],
       disabledRules: roleDisabledRules(),
     });
     const { decision, outcomes } = await evaluateAndDeliver(attemptEvent, deliveryCtx);
+    if (role === 'build') {
+      contradictoryEvidence.recordUnresolvedGateChecks(decision?.remaining_gaps ?? [], activeRevision ?? null);
+    }
 
     if (sessionId !== attemptSession) {
       return { accepted: false, refused: true, reason: 'Session changed during review' };
@@ -2504,6 +2411,23 @@ export function createPiHookController({
       return { accepted: false, refused: true, hold: 'verify', reason: rothermelReason, decision, outcomes };
     }
 
+    if (lateSpecRecallReason) {
+      lateSpecRecall.markFinishHoldDelivered();
+      return { accepted: false, refused: true, hold: 'spec_recall', reason: lateSpecRecallReason, decision, outcomes };
+    }
+
+    if (contradictoryEvidenceReason) {
+      contradictoryEvidence.evaluateFinishHold(ceSnapshot);
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'contradictory_evidence',
+        reason: contradictoryEvidenceReason,
+        ruleIds: ['contradictory-evidence-ledger'],
+        decision,
+        outcomes,
+      };
+    }
     if (answer) {
       heldAnswer = null;
       repairedReviews.delete(pendingReview.reviewedDiff);
@@ -3100,7 +3024,12 @@ export function createPiHookController({
         });
         notify(`modulator: the builder rejected these review findings. Check each rejection.\n${details.join('\n')}`);
       }
-      return { rejectedFindings: rejected, reportedFixes: review.fixed, changedSinceReview: diffSha256 !== review.reviewedDiff };
+      return {
+        rejectedFindings: rejected,
+        ...(rejected.length && { answeredFindings: listFindings(result) }),
+        reportedFixes: review.fixed,
+        changedSinceReview: diffSha256 !== review.reviewedDiff,
+      };
     }
 
     // A later attempt must answer what is still open, not repeat this change.
@@ -3363,6 +3292,27 @@ export function createPiHookController({
     abandonPending,
     handleCommand,
     endExtraChecks,
+    evaluateContradictoryEvidence({ remainingGaps = null, reconciledTestFiles = [] } = {}) {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      const retired =
+        role === 'build' && observedFailedTestCommands.size > 0
+          ? findRetiredScratchTestChecks({
+              cwd: sessionCwd,
+              commands: [...observedFailedTestCommands.values()],
+              baseRef: buildStart?.head || 'HEAD',
+            })
+          : [];
+      return contradictoryEvidence.evaluate({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        currentRevision: evidenceRevision(git),
+        reconciledTestFiles,
+        retiredChecks: retired,
+        remainingGaps,
+      });
+    },
     getState() {
       return {
         sessionId,
@@ -3378,11 +3328,16 @@ export function createPiHookController({
         untrackedStacks: Object.fromEntries(untrackedStacks),
         openCalls: [...openCalls.keys()],
         promptPrefixSha256: adapter.getPromptPrefixSha256(sessionId),
+        reviewBaseSha: buildStart?.head ?? null,
         verificationEvidence: {
           passingCommands: [...observedPassingCommands],
           passingCommandsSinceLastEdit: [...observedPassingCommandsSinceLastEdit],
+          editedPaths: [...allSessionEditedPaths],
+          workbenchDir: getWorkbenchDir(),
           hasEditedFile,
         },
+        lateSpecRecall: lateSpecRecall.getState(),
+        contradictoryEvidence: contradictoryEvidence.getState(),
       };
     },
     getEmittedEvents() {

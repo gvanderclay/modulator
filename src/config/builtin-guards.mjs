@@ -132,6 +132,40 @@ export const BUILTIN_GUARDS = Object.freeze([
   }),
   guard('second-look-zero-import-seams',
     'Give the second look code that is linked by routes, events or tables only', ['pi', 'harness']),
+  // Prompt marathoner builders with decaying context to re-read external specifications late in the build.
+  guard('late-spec-recall', 'Prompt marathoner builders to re-read the specification late in the build before finishing', HOOK_HOSTS, {
+    traits: {
+      buildTempo: ['marathoner', 'heavy_marathoner'],
+      contextDecayProfile: ['stale_code_cache', 'constraint_dropper'],
+    },
+  }),
+  // Establish expected behavior from the specification fresh without anchoring on prior review findings.
+  guard('independent-followup-review',
+    'Run follow-up reviews as a fresh independent specification audit without exposing earlier review conclusions',
+    ['pi', 'harness']),
+  guard('review-correction-counter-derivation',
+    'Require builders to independently derive expected behavior from the specification before accepting review corrections',
+    ['pi', 'harness']),
+  guard('certification-semantic-audit',
+    'Surface certified requirement-to-test claims and on-disk test excerpts to isolated reviewers for semantic verification',
+    ['pi']),
+  guard('immutable-obligation-ledger',
+    'Preserve verification obligations from the first accepted matrix across revisions and separate permanent tests, workbench probes, and static checks',
+    ['pi']),
+  guard('reconstructed-verification-evidence',
+    'Reconstruct verification evidence from observed execution and hold finish once when initial obligations lack a post-edit repository runtime test run',
+    ['pi'], {
+      traits: { buildTempo: ['sprinter'] },
+    }),
+  guard('contradictory-evidence-ledger',
+    'Track observed test failures, modified HEAD test expectations, selector narrowing, and unresolved finish checks across build and isolated review',
+    ['pi', 'harness']),
+  guard('sibling-assumption-sweep',
+    'Require reviewers and repairing builders to generalize confirmed structural defects across sibling modules sharing the same assumption',
+    ['pi', 'harness']),
+  guard('head-package-gate-lock',
+    'Anchor stack verification to HEAD-tracked package manifests and flag untracked scratch subprojects created to satisfy gates',
+    HOOK_HOSTS),
 ]);
 const BY_ID = new Map(BUILTIN_GUARDS.map((entry) => [entry.id, entry]));
 
@@ -208,6 +242,13 @@ const QUIET_BUILD_RETAINED_GUARDS = new Set([
   'esm-linker-facts',
   'trace-test-flaw-slicer',
   'second-look-zero-import-seams',
+  'independent-followup-review',
+  'review-correction-counter-derivation',
+  'certification-semantic-audit',
+  'immutable-obligation-ledger',
+  'contradictory-evidence-ledger',
+  'sibling-assumption-sweep',
+  'head-package-gate-lock',
 ]);
 
 export const QUIET_BUILD_DISABLED_GUARDS = Object.freeze(

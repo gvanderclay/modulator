@@ -653,6 +653,42 @@ test('evidence-linked certification verifies matrix edge cases on disk and obser
   }
 });
 
+// node --test --test-name-pattern='certification rejects Node' test/engine-build-review.test.mjs
+test('certification rejects Node syntax checks as proof of a named test', (t) => {
+  const cwd = makeTempDir();
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, 'input.test.mjs'), "import test from 'node:test'; test('empty input', () => {});\n");
+  const certify = (command, observed = command) => {
+    const doc = JSON.parse(makeValidCertificationPayload());
+    doc.verified_requirements = [{
+      ...doc.verified_requirements[0],
+      last_run_command: command,
+      verified_cases: [{ case: 'empty', test_file: 'input.test.mjs', test_name: 'empty input' }],
+    }];
+    return checkProtocolArtifact('certification', JSON.stringify(doc), {
+      cwd, observedPassingCommands: [observed], observedPassingCommandsSinceLastEdit: [observed], hasEditedFile: true,
+    });
+  };
+
+  const run = 'node --test input.test.mjs';
+  const check = 'node --check input.test.mjs';
+  assert.equal(certify(run).ok, true);
+  assert.equal(certify('node input.test.mjs --check').ok, true);
+  assert.equal(certify('./node --check input.test.mjs').ok, true);
+  assert.equal(certify(`${check} && ${run}`).ok, true);
+  assert.match(certify(run, check).summary, /does not match any passing command/);
+  for (const command of [
+    check,
+    'env CI=1 node -c "input.test.mjs"',
+    'node --no-warnings --check input.test.mjs',
+    'cd . && node --check input.test.mjs && node -c input.test.mjs',
+  ]) {
+    const result = certify(command);
+    assert.equal(result.ok, false, command);
+    assert.match(result.summary, /syntax check/);
+  }
+});
+
 // node --test --test-name-pattern='certification rejects Go' test/engine-build-review.test.mjs
 test('certification rejects Go cases excluded by a literal -run filter', (t) => {
   const cwd = makeTempDir();
@@ -700,6 +736,48 @@ test('certification rejects Go cases excluded by a literal -run filter', (t) => 
     ['go test . -run TestRead && go test . -run TestWrite', 'TestWrite'],
   ]) {
     assert.equal(certify(command, name).ok, true, command);
+  }
+});
+
+// node --test --test-name-pattern='certification rejects Go tests outside' test/engine-build-review.test.mjs
+test('certification rejects Go tests outside the selected local packages', (t) => {
+  const cwd = makeTempDir();
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'store', 'cache'), { recursive: true });
+  mkdirSync(join(cwd, 'storefront'));
+  writeFileSync(join(cwd, 'store', 'cache', 'cache_test.go'), 'package cache\nimport "testing"\nfunc TestRead(t *testing.T) {}\n');
+  const certify = (command, observedPassingCommands = [command]) => {
+    const doc = JSON.parse(makeValidCertificationPayload());
+    doc.verified_requirements = [{
+      ...doc.verified_requirements[0],
+      last_run_command: command,
+      verified_cases: [{ case: 'read', test_file: 'store/cache/cache_test.go', test_name: 'TestRead' }],
+    }];
+    return checkProtocolArtifact('certification', JSON.stringify(doc), { cwd, observedPassingCommands });
+  };
+  assert.equal(certify('go test .', ['cd store/cache && go test .']).ok, true);
+  assert.equal(certify('go test .', ['go test .', 'cd store/cache && go test . || true']).ok, false);
+  const filtered = certify('go test . -run TestWrite', ['cd store/cache && go test . -run TestWrite']);
+  assert.match(filtered.summary, /-run.*excludes.*TestRead/);
+  for (const command of [
+    'go test .',
+    'GOPROXY=off go test -mod=vendor ./store/ -count=1',
+    'go test ./storefront/...',
+    'go test ./storefront/... ./store -run "TestRead|TestWrite"',
+  ]) {
+    const result = certify(command);
+    assert.equal(result.ok, false, command);
+    assert.match(result.summary, /package.*excludes.*cache_test.go/);
+  }
+  for (const command of [
+    'go test ./store ./store/cache/ -count=1',
+    'go test -race ./store/...',
+    'go test ./...',
+    'go test ./store "$OTHER_PACKAGES"',
+    'go test example.org/store/cache',
+    'go test ./store && go test ./store/cache',
+  ]) {
+    assert.equal(certify(command).ok, true, command);
   }
 });
 

@@ -9,13 +9,22 @@ import { startSubsessionWatchdog } from './subsession-watchdog.mjs';
 import { clipFindingText, clipText, effectiveReviewVerdict, findingDetails } from './isolated-review.mjs';
 import { isPathOutsideCheckout } from './observations.mjs';
 import { spawnPi, stopPi } from './pi-process.mjs';
-import { FOLLOW_UP_AUDIT_GUIDE, formatFollowUpReviewGuidance, INITIAL_REVIEW_BOUNDARY_GUIDE, REVIEW_AUDIT_GUIDE } from '../../harness/review.mjs';
+import {
+  FOLLOW_UP_AUDIT_GUIDE,
+  formatFollowUpReviewGuidance,
+  INITIAL_REVIEW_BOUNDARY_GUIDE,
+  LEGACY_FOLLOW_UP_AUDIT_GUIDE,
+  REVIEW_AUDIT_GUIDE,
+  SIBLING_ASSUMPTION_REVIEW_GUIDE,
+} from '../../harness/review.mjs';
 import {
   SECOND_LOOK_MAX_CHARS, SECOND_LOOK_TIMEOUT_MS, extractInterfaceCone, formatSecondLookMessage, parseSecondLookPicks, specSections,
 } from '../../harness/second-look.mjs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isGuardEnabled } from '../../config/builtin-guards.mjs';
+import { interpolateFacts } from '../../contracts/patterns.mjs';
 import { resolveFamilyPolicy, resolveWorkloadThinking } from '../../config/family-policy.mjs';
 
 export const REVIEW_TOOLS = ['read', 'grep', 'find', 'ls', 'modulator_review_diff', 'modulator_complete_review'];
@@ -472,28 +481,59 @@ async function reviewOnce(params) {
     return { verdict: 'failed', findings: [], error: 'Missing builder model' };
   }
   const request = prompt === reviewBrief ? null : prompt;
-  const guidance = formatFollowUpReviewGuidance(params);
-  const inputForModel = reviewer => [
-    !guidance && task
-      ? 'Review the changes in this isolated workspace. First read the task below and derive the exact expected behavior, classifications, and edge cases directly from it before reading the diff or builder tests; then use modulator_review_diff for status and diff and inspect files and callers.'
-      : 'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
-    !guidance && task && 'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
-    guidance ? FOLLOW_UP_AUDIT_GUIDE : REVIEW_AUDIT_GUIDE,
-    params.shell && [
-      guidance
-        ? 'Use bash in this disposable copy to verify that repaired behaviors work and confirm any suspected remaining defect with a concrete reproduction.'
-        : 'Use bash in this disposable copy to verify a consequential requested behavior independently. Derive the expected public result from the request before looking at the tests.',
-      !guidance && resolveFamilyPolicy(reviewer.provider + '/' + reviewer.id).settings.review_option_probe &&
-        'Choose a guarantee that must hold across inputs or configurations. Exercise it with a permitted non-default option that changes how the input is processed. Try an input whose representation changes along that path. Verify that the option took effect and compare the observable results.',
-      'Run only a small reproduction or a specific affected test file or case. Never run the full suite, even if requested. Stay in this copy, use installed dependencies, avoid network access, and do not edit project files.',
-      'Give the command and observed result. Treat a setup error, unavailable dependency or pre-existing failure as inconclusive. If no focused check is available, state the gap.',
-    ].filter(Boolean).join(' '),
-    guidance || INITIAL_REVIEW_BOUNDARY_GUIDE,
-    'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
-    params.omittedLinks?.length &&
-      `These untracked links lead outside the project or to a missing target, so this copy leaves them out: ${params.omittedLinks.map(path => JSON.stringify(path)).join(', ')}`,
-    task, reviewBrief, request,
-  ].filter(Boolean).join('\n\n');
+  const hasPriorFindings = Array.isArray(params.priorFindings) && params.priorFindings.length > 0;
+  const isFollowUp = Boolean(params.followUp || hasPriorFindings);
+  let injectedBytes = 0;
+  const inputForModel = reviewer => {
+    const reviewerId = reviewer.provider + '/' + reviewer.id;
+    const independentFollowUp = isGuardEnabled('independent-followup-review', {
+      model: reviewerId,
+      disabledRules: params.disabledRules ?? [],
+    });
+    const siblingSweep = isGuardEnabled('sibling-assumption-sweep', {
+      model: reviewerId,
+      disabledRules: params.disabledRules ?? [],
+    });
+    const guidance = hasPriorFindings
+      ? formatFollowUpReviewGuidance({ ...params, independent: independentFollowUp })
+      : '';
+    // A repair report can repeat earlier conclusions even when the findings are hidden.
+    // Custom review rules can also embed a bounded copy of {review_brief} in their prompt.
+    const hideReport = independentFollowUp && (params.hasRepairs || hasPriorFindings);
+    const renderedBrief = hideReport && reviewBrief && request &&
+      interpolateFacts('{review_brief}', { review_brief: reviewBrief }).text;
+    const retainedRequest = renderedBrief ? request.replaceAll(renderedBrief, '') : request;
+    // Count only the rule's contribution. A report-only rule has no separate request.
+    injectedBytes = Buffer.byteLength((hideReport ? retainedRequest : prompt) ?? '', 'utf8');
+    return [
+      (!guidance || independentFollowUp) && task
+        ? 'Review the changes in this isolated workspace. First read the task below and derive the exact expected behavior, classifications, and edge cases directly from it before reading the diff or builder tests; then use modulator_review_diff for status and diff and inspect files and callers.'
+        : 'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
+      (!guidance || independentFollowUp) && task &&
+        'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
+      guidance && !independentFollowUp ? LEGACY_FOLLOW_UP_AUDIT_GUIDE : REVIEW_AUDIT_GUIDE,
+      (!guidance || independentFollowUp) && siblingSweep && SIBLING_ASSUMPTION_REVIEW_GUIDE,
+      params.shell && [
+        isFollowUp
+          ? independentFollowUp
+            ? 'Use bash in this disposable copy to verify that repaired behaviors work, probe an independently selected requirement from the task, and confirm any suspected defect with a concrete reproduction.'
+            : 'Use bash in this disposable copy to verify that repaired behaviors work and confirm any suspected remaining defect with a concrete reproduction.'
+          : 'Use bash in this disposable copy to verify a consequential requested behavior independently. Derive the expected public result from the request before looking at the tests.',
+        !isFollowUp && resolveFamilyPolicy(reviewerId).settings.review_option_probe &&
+          'Choose a guarantee that must hold across inputs or configurations. Exercise it with a permitted non-default option that changes how the input is processed. Try an input whose representation changes along that path. Verify that the option took effect and compare the observable results.',
+        'Run only a small reproduction or a specific affected test file or case. Never run the full suite, even if requested. Stay in this copy, use installed dependencies, avoid network access, and do not edit project files.',
+        'Give the command and observed result. Treat a setup error, unavailable dependency or pre-existing failure as inconclusive. If no focused check is available, state the gap.',
+      ].filter(Boolean).join(' '),
+      (!guidance || independentFollowUp) && INITIAL_REVIEW_BOUNDARY_GUIDE,
+      guidance,
+      'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
+      params.omittedLinks?.length &&
+        `These untracked links lead outside the project or to a missing target, so this copy leaves them out: ${params.omittedLinks.map(path => JSON.stringify(path)).join(', ')}`,
+      task,
+      !hideReport && reviewBrief,
+      retainedRequest,
+    ].filter(Boolean).join('\n\n');
+  };
   // The reviewer's settings. The builder shares this process, so process.env stays as it is.
   // A parent's Git directory or index would redirect probes to its checkout, and a study
   // variable would make the review a part of the study.
@@ -543,7 +583,7 @@ async function reviewOnce(params) {
   // A JSON reply may still be awaiting reassessment when the next request fails.
   if (error && !usedTool) verdict = null;
   const stalled = typeof error === 'string' && error.startsWith('stalled_no_activity:');
-  const result = verdict ?? {
+  const result = verdict ? { ...verdict, injected_bytes: injectedBytes } : {
     verdict: stalled ? 'timeout' : 'failed', findings: [],
     error: error ? `Pi review ${stalled ? 'stalled' : 'failed'}: ${error}` : 'Missing valid final review verdict',
     ...(failedMessage && { failedMessage }),

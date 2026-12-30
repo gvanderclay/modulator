@@ -67,3 +67,20 @@ export {
   detectCallerFrameMutationHazards,
   hasRetainedCallerReferenceTest,
 } from './caller-frame-guard.mjs';
+
+export {
+  LATE_SPEC_RECALL_MARK,
+  buildLateSpecFinishHold,
+  buildLateSpecRecallNote,
+  createLateSpecRecallTracker,
+  extractSpecPathsFromCommand,
+  isCandidateSpecPath,
+} from './late-spec-recall.mjs';
+
+export {
+  createContradictoryEvidenceTracker,
+  formatContradictoryEvidenceAuditBlock,
+  hasNarrowTestSelector,
+  inspectModifiedHeadTestFiles,
+  isBaselineTestFilePath,
+} from './contradictory-evidence.mjs';

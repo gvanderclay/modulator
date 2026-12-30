@@ -1143,7 +1143,9 @@ test('v2 E2E: isolated worktree Review runs outside builder checkout, returns fi
           ),
         () =>
           piAi.fauxAssistantMessage(
-            [piAi.fauxToolCall('modulator_complete_build', { summary: 'Added /metrics route guard per review', tests_run: [] })],
+            [piAi.fauxToolCall('modulator_complete_build', {
+              summary: 'Added /metrics route guard per review', tests_run: [], notes: 'The reviewer requested an auth check.',
+            })],
             { stopReason: 'toolUse' },
           ),
       ],
@@ -1194,13 +1196,14 @@ test('v2 E2E: isolated worktree Review runs outside builder checkout, returns fi
     assert.ok(review.prompt.includes(REVIEW_AUDIT_GUIDE), 'Pi isolated review prompt must include REVIEW_AUDIT_GUIDE');
     assert.match(review.prompt, /just below, at, and just above .*reported value and the actual decision/);
     assert.doesNotMatch(review.prompt, /This is a follow-up review/);
+    assert.match(review.prompt, /Added \/metrics route/);
     const followUp = reviewers.reviews()[1];
-    assert.match(followUp.prompt, /This is a follow-up review after the builder reported repairs/);
-    assert.match(followUp.prompt, /\[src\/routes\.mjs:3\] Missing \/metrics route guard/);
-    assert.match(followUp.prompt, /do not reopen settled areas or raise speculative objections/);
-    assert.doesNotMatch(followUp.prompt, /Challenge the assumptions in the tests/);
-    assert.doesNotMatch(followUp.prompt, /every changed and newly added file in full|Check each requirement/);
-    assert.match(followUp.prompt, /affected callers/);
+    assert.match(followUp.prompt, /Update routes and finish build/);
+    assert.doesNotMatch(followUp.prompt, /route guard per review|reviewer requested an auth check/);
+    assert.match(followUp.prompt, /independent follow-up audit after a repair round/);
+    assert.doesNotMatch(followUp.prompt, /\[src\/routes\.mjs:3\] Missing \/metrics route guard/,
+      'fresh independent follow-up audit must withhold prior review conclusions');
+    assert.ok(followUp.prompt.includes(REVIEW_AUDIT_GUIDE), 'fresh follow-up audit runs full REVIEW_AUDIT_GUIDE');
     assert.match(followUp.prompt, /exact file, line, and evidence/);
     assert.match(JSON.stringify(second.messages.at(-1)), /\+ {2}'\/metrics',/);
     // Nothing of the review enters the builder's conversation, and the builder keeps its model and level.
@@ -1218,7 +1221,11 @@ test('v2 E2E: isolated worktree Review runs outside builder checkout, returns fi
     assert.match(needsFixRun.uiStatus.get('modulator'), /^modulator: build/);
     const own = needsFixRun.records.filter(r => r.session_id === needsFixRun.session.sessionId);
     assert.deepEqual([...new Set(own.map(r => r.role))], ['build']);
-    assert.ok(own.some(r => r.opportunity.rule_id === 'fresh-self-review' && r.delivery.status === 'delivered'));
+    const reviewRecords = own.filter(r => r.opportunity.rule_id === 'fresh-self-review');
+    assert.deepEqual(reviewRecords.map(r => r.delivery.status), ['delivered', 'delivered']);
+    const { delivery, cost } = reviewRecords[1];
+    assert.ok(delivery.proposed_bytes > 0);
+    assert.deepEqual([delivery.injected_bytes, cost.direct.injected_bytes], [0, 0]);
     assert.ok(needsFixRun.records.every(r => r.session_id === needsFixRun.session.sessionId || r.role === 'review'));
 
     // Second completion accepted cleanly after follow-up review passes
@@ -1277,6 +1284,7 @@ test('v2 E2E: isolated worktree Review runs outside builder checkout, returns fi
       assert.ok(passing.reviews()[1].prompt.includes(REVIEW_AUDIT_GUIDE),
         'an unrelated change after a pass still gets a full audit despite the shorter deadline');
       assert.doesNotMatch(passing.reviews()[1].prompt, /builder reported repairs/);
+      assert.match(passing.reviews()[1].prompt, /Updated README/);
       assert.equal(passing.reviews().length, 2,
         'a build session runs up to two automatic reviews, including across a stack reload');
       assert.equal(existsSync(join(wsPass.dir, 'REVIEW_WORKTREE_PROBE.tmp')), false);
@@ -2241,6 +2249,29 @@ test('an isolated reviewer reads its settings and Git state apart from the build
   assert.doesNotMatch(await reviewDiff(ws.dir), /OTHER-REPOSITORY/);
 });
 
+// node --test --test-name-pattern='custom review instructions' test/v2-e2e.test.mjs
+for (const [scope, repair] of [
+  ['numbered findings', { priorFindings: [{ number: 1, summary: 'Change the return value.' }] }],
+  ['oversized checklist', { hasRepairs: true, priorFindings: [] }],
+]) {
+  test(`an independent repair audit keeps custom review instructions without the embedded report (${scope})`, async t => {
+    const ws = makeTempGitRepo();
+    t.after(ws.cleanup);
+    const reviewers = scriptReviewers({ reviews: [{ verdict: 'pass', findings: [] }] });
+    const reviewBrief = 'I applied the previous recommendation. '.repeat(200);
+    const { interpolateFacts } = await import('../src/contracts/patterns.mjs');
+    const prompt = interpolateFacts('Inspect the public API. {review_brief}', { review_brief: reviewBrief }).text;
+    const result = await runPiSubsessionReview({
+      ...await scriptedHost(t, ws, reviewers), workspacePath: ws.dir, projectRoot: ws.dir, containerPath: ws.outer,
+      reviewDepth: 1, model: 'fixture/model', stateDir: ws.stateDir, recordsDir: join(ws.stateDir, 'records'),
+      piAi, prompt, reviewBrief, ...repair,
+    });
+    assert.equal(result.verdict, 'pass', result.error);
+    assert.match(reviewers.requests[0].prompt, /Inspect the public API/);
+    assert.doesNotMatch(reviewers.requests[0].prompt, /previous recommendation|Change the return value/);
+  });
+}
+
 // node --test --test-name-pattern='review retry' test/v2-e2e.test.mjs
 test('a review retry stops at the remaining spend limit and excludes context overflow', async t => {
   const ws = makeTempGitRepo();
@@ -2784,14 +2815,42 @@ test('an isolated reviewer receives custom instructions alongside the build repo
   assert.equal(delivery.injected_bytes, Buffer.byteLength(instruction));
 });
 
-// node --test --test-name-pattern='Pi reserves a third|Pi respects an explicit two|Pi stops after three' test/v2-e2e.test.mjs
-for (const [name, { limit, route = '/v1/private/metrics', thirdFinding }] of [
-  ['Pi reserves a third review for a repair of the second review findings', {}],
-  ['Pi reserves a third review when a repair restores a rejected revision', {
+// node --test --test-name-pattern='repair review counts' test/v2-e2e.test.mjs
+test('an independent repair review counts only the custom instruction left after removing the report', async t => {
+  const instruction = 'Check café routes. ';
+  const pack = makeSignedTeamPack({ rules: [{
+    id: 'fresh-self-review', pack: 'team', when: { event: 'finish', role: 'build', detector: 'diff_not_reviewed' },
+    do: { review: instruction + '{review_brief}' },
+  }] });
+  const { reviews, run } = await buildWithLook(t, {
+    config: {}, files: { '.modulator/pack.json': JSON.stringify(pack) },
+    prompts: ['/modulator trust approve', 'Update the routes.'],
+    reviewers: { reviews: [
+      { verdict: 'needs-fix', findings: [{ severity: 'blocking', summary: 'Route should be private' }] },
+      { verdict: 'pass', findings: [] },
+    ] },
+    responses: [addRoute, complete(), editRoute('/metrics', '/private/metrics'), complete()],
+  });
+  assert.ok(reviews[1].prompt.includes(instruction));
+  assert.doesNotMatch(reviews[1].prompt, /Build summary: Done/);
+  const [first, repair] = run.records.filter(r => r.opportunity.rule_id === 'fresh-self-review');
+  const bytes = Buffer.byteLength(instruction);
+  assert.ok(first.delivery.proposed_bytes > bytes);
+  assert.equal(repair.delivery.proposed_bytes, first.delivery.proposed_bytes);
+  assert.deepEqual([repair.delivery.injected_bytes, repair.cost.direct.injected_bytes], [bytes, bytes]);
+});
+
+// node --test --test-name-pattern='Pi reserves extra|Pi respects an explicit two|Pi stops after four' test/v2-e2e.test.mjs
+for (const [name, { limit, route = '/v1/private/metrics', thirdFinding, fourthFinding }] of [
+  ['Pi reserves extra reviews for repairs of second and third review findings', {}],
+  ['Pi reserves extra reviews when a repair restores a rejected revision', {
     route: '/metrics', thirdFinding: 'Route should be private',
   }],
   ['Pi respects an explicit two-review limit even after a repair', { limit: 2 }],
-  ['Pi stops after three reviews even if another repair follows', { thirdFinding: 'Route needs the current version' }],
+  ['Pi stops after four reviews even if another repair follows', {
+    thirdFinding: 'Route needs the current version',
+    fourthFinding: 'Route needs auth tag',
+  }],
 ]) {
   test(name, async t => {
     const workspace = makeTempGitRepo(limit === undefined ? {} : {
@@ -2805,6 +2864,7 @@ for (const [name, { limit, route = '/v1/private/metrics', thirdFinding }] of [
     const reviewers = scriptReviewers({ reviews: [
       repair('Route should be private'), repair('Route needs a version'),
       thirdFinding ? repair(thirdFinding) : { verdict: 'pass', findings: [] },
+      ...(thirdFinding ? [fourthFinding ? repair(fourthFinding) : { verdict: 'pass', findings: [] }] : []),
     ] });
     const run = await runV2PiSession({
       workspace, reviewers, env: { MODULATOR_ROLE: 'build' }, prompts: ['Add a private versioned metrics route'],
@@ -2813,6 +2873,7 @@ for (const [name, { limit, route = '/v1/private/metrics', thirdFinding }] of [
         editRoute('/metrics', '/private/metrics'), complete(),
         editRoute('/private/metrics', route), complete(),
         ...(thirdFinding ? [editRoute(route, '/v2/private/metrics'), complete()] : []),
+        ...(fourthFinding ? [editRoute('/v2/private/metrics', '/v2/private/auth/metrics'), complete()] : []),
       ],
     });
     const finishes = run.toolResults.filter(r => r.toolName === 'modulator_complete_build');
@@ -2821,12 +2882,20 @@ for (const [name, { limit, route = '/v1/private/metrics', thirdFinding }] of [
       assert.equal(finishes[2].details.refused, true);
       assert.equal(finishes[2].details.reviewResult?.verdict, 'needs-fix');
     }
-    assert.equal(reviewers.reviews().length, limit ?? 3);
-    assert.match(reviewers.reviews().at(-1).prompt, /final review pass/);
-    assert.match(reviewers.reviews().at(-1).prompt, limit === 2 ? /Route should be private/ : /Route needs a version/);
+    if (fourthFinding) {
+      assert.equal(finishes[3].details.refused, true);
+      assert.equal(finishes[3].details.reviewResult?.verdict, 'needs-fix');
+    }
+    const expectedReviews = limit ?? (thirdFinding ? 4 : 3);
+    assert.equal(reviewers.reviews().length, expectedReviews);
+    if (expectedReviews === 4 || limit) {
+      assert.match(reviewers.reviews().at(-1).prompt, /final review pass/);
+    }
+    assert.match(reviewers.reviews().at(-1).prompt, /independent follow-up audit after a repair round/);
+    assert.doesNotMatch(reviewers.reviews().at(-1).prompt, /Route should be private|Route needs a version/);
     const last = finishes.at(-1).details;
     assert.equal(last.ok, true);
-    if (limit || thirdFinding) assert.match(last.reviewSkipReason, /limit/);
+    if (limit || fourthFinding) assert.match(last.reviewSkipReason, /limit/);
     else assert.equal(last.reviewResult.verdict, 'pass');
   });
 }
@@ -3312,6 +3381,48 @@ test('v2 rejects an invalid matrix or certification without saving it', async t 
     readdirSync(dirname(fenced.details.path)).sort(),
     [fenced, full, nextBuild, abandoned, replacement].map(r => basename(r.details.path)).sort(),
   );
+});
+
+// node --test --test-name-pattern='isolated review receives certification evidence' test/v2-e2e.test.mjs
+test('isolated review receives certification evidence only for the current matrix and keeps obligations submitted after editing', async t => {
+  const testFile = 'test/routes.test.mjs';
+  const command = 'node --test ' + testFile;
+  const replacement = ['modulator_artifact', { kind: 'matrix', payload: JSON.stringify({
+    requirements: [{ id: 'REQ-2', clause: 'Reject empty paths', edge_or_fault_cases: ['empty path'], planned_test_file: testFile }],
+    reconciled_obligations: [{
+      original_id: 'REQ-1', original_case: 'empty route', disposition: 'superseded_by',
+      replacement_id: 'REQ-2', replacement_case: 'empty path',
+    }],
+  }) }];
+  const matrix = clause => ['modulator_artifact', { kind: 'matrix', payload: JSON.stringify({
+    requirements: [{ id: 'REQ-1', clause, edge_or_fault_cases: ['empty route'], planned_test_file: testFile }],
+  }) }];
+  const certification = ['modulator_artifact', { kind: 'certification', payload: JSON.stringify({
+    verified_requirements: [{
+      req_id: 'REQ-1', status: 'verified', last_run_passed: true, last_run_command: command,
+      verified_cases: [{ case: 'empty route', test_file: testFile, test_name: 'rejects empty route' }],
+    }],
+    self_review: { baseline_tests_intact: true, no_untested_clauses: true, boundary_and_fault_paths_checked: true },
+  }) }];
+  for (const replace of [false, true]) {
+    const ws = makeTempGitRepo({ [testFile]: "import test from 'node:test';\ntest('rejects empty route', () => {});\n" });
+    t.after(ws.cleanup);
+    const reviewers = scriptReviewers();
+    const run = await runV2PiSession({
+      workspace: ws, reviewers, env: { MODULATOR_ROLE: 'build' }, prompts: ['Add the route'],
+      responses: [
+        addRoute, callTools(matrix('Reject empty routes'), ['bash', { command }], certification),
+        ...(replace ? [callTools(replacement), callTools(matrix('Support empty routes'))] : []),
+        callTools(['modulator_complete_build', { summary: 'Added route', tests_run: [command] }]),
+      ],
+    });
+    for (const result of run.toolResults) assert.equal(result.isError, false, result.firstText);
+    const prompt = reviewers.reviews()[0].prompt;
+    assert.equal(prompt.includes("test('rejects empty route'"), !replace);
+    assert.match(prompt, /Reject empty routes.*"empty route"/);
+    assert.doesNotMatch(prompt, /pre-edit verification obligations|when the specification was first read|before any implementation/i);
+    assert.doesNotMatch(prompt, /superseded_by REQ-2/);
+  }
 });
 
 // node --test --test-name-pattern='v2 evidence-linked certification' test/v2-e2e.test.mjs

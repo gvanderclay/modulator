@@ -2489,6 +2489,10 @@ test('Review limits include setup, reject overspend and prevent concurrent passe
     return { verdict: 'pass', findings: [], usage: { cost: { total: 1.1 } } };
   };
   const cancelled = await runIsolatedReview({ ...opts, reviewRunner, signal: AbortSignal.abort() });
+  assert.equal(cancelled.review_result.usage.spend_usd, 0);
+  const noCopy = await runIsolatedReview({ ...opts, reviewRunner, createWorkspace: () => { throw new Error('spawnSync git ETIMEDOUT'); } });
+  assert.equal(noCopy.review_result.verdict, 'failed');
+  assert.equal(noCopy.review_result.usage.spend_usd, 0, 'no model was called, so the cost is known');
   assert.equal(cancelled.review_result.verdict, 'cancelled');
   assert.equal(cancelled.spend_usd, 0);
   const timeout = await runIsolatedReview({
@@ -2496,6 +2500,7 @@ test('Review limits include setup, reject overspend and prevent concurrent passe
   });
   assert.equal(launches, 0);
   assert.equal(timeout.review_result.verdict, 'timeout');
+  assert.equal(timeout.review_result.usage.spend_usd, 0);
   const overspend = await runIsolatedReview({ ...opts, reviewRunner, budgetLimits: { max_spend_usd: 1 } });
   assert.equal(overspend.review_result.verdict, 'failed');
   assert.equal(overspend.spend_usd, 1.1);
@@ -3066,8 +3071,8 @@ async function buildWithOpenFindings(t, {
       if (reviews > 1) return { verdict: 'pass', findings: [] };
       return { verdict: 'needs-fix', findings: [
         { severity: 'blocking', summary: 'Say hello' },
-        { severity: 'advisory', summary: 'Add a comment' },
-        { severity: 'blocking', summary: 'Handle null' },
+        { id: 'F3', severity: 'advisory', summary: 'Add a comment' },
+        { id: 'F2', severity: 'blocking', summary: 'Handle null' },
       ] };
     },
   });
@@ -3133,6 +3138,23 @@ test('a build with modulator_complete_build active keeps completion-tool guidanc
     getActiveTools: () => ['read', 'bash', 'edit', 'write', 'modulator_complete_build'],
   });
   assert.match(review.reason, /modulator_complete_build/);
+});
+
+// node --test --test-name-pattern='repair numbers' test/pi-adapter.test.mjs
+test('repair numbers stay stable when reviewer IDs are out of order', async t => {
+  const { review, edit, answer } = await buildWithOpenFindings(t);
+  assert.equal(review.reviewResult.findings[2].id, 'F2');
+  assert.match(review.reason, /^3\. .*Handle null/m);
+  assert.doesNotMatch(review.reason, /\bF[23]\b/);
+
+  edit('export const greet = () => "hello";\n');
+  const remaining = await answer([1]);
+  assert.match(remaining.reason, /^3\. .*Handle null/m);
+  assert.doesNotMatch(remaining.reason, /\bF2\b/);
+  edit('export const greet = name => name && "hello";\n');
+  const completed = await answer([3]);
+  assert.equal(completed.accepted, true);
+  assert.deepEqual(completed.reportedFixes, [1, 3]);
 });
 
 // node --test --test-name-pattern='instruction to sort findings' test/pi-adapter.test.mjs

@@ -1044,10 +1044,21 @@ export function createPiAdapter(options = {}) {
 
         const reviewBrief = event.observations?.facts?.review_brief ?? null;
         const prompt = reviewPrompt(action.message, reviewBrief);
+        const effectiveDisabled = [...(options.disabledRules ?? []), ...(ctx.disabledRules ?? [])];
         const faganActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
           isGuardEnabled('fagan-grounded-review', {
             model: event.model ?? sessionState.model,
-            disabledRules: [...(options.disabledRules ?? []), ...(ctx.disabledRules ?? [])],
+            disabledRules: effectiveDisabled,
+          });
+        const counterDerivationActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('review-correction-counter-derivation', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const siblingSweepActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('sibling-assumption-sweep', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
           });
         let reviewRes;
         try {
@@ -1064,7 +1075,9 @@ export function createPiAdapter(options = {}) {
             allowReviewCalls,
             prompt,
             reviewBrief,
+            hasRepairs: ctx.hasRepairs,
             priorFindings: ctx.priorReviewFindings ?? [],
+            remainingGaps: Array.isArray(decision?.remaining_gaps) ? decision.remaining_gaps : [],
             baseSha: event.observations?.git?.review_base_sha ?? null,
             budgetLimits: budgets.parent_task_limits,
             spentMs: sessionState.spentMs,
@@ -1105,6 +1118,8 @@ export function createPiAdapter(options = {}) {
           repairPrompt: formatReviewFindingsForBuilder(effectiveReviewResult, {
             cwd,
             omitSuggestedCorrection: faganActive,
+            counterDerivation: counterDerivationActive,
+            siblingAssumptionSweep: siblingSweepActive,
           }),
         };
 
@@ -1112,7 +1127,7 @@ export function createPiAdapter(options = {}) {
           outcomes.push({
             ...id,
             status: 'delivered',
-            injected_bytes: Buffer.byteLength(prompt, 'utf8'),
+            injected_bytes: reviewRes.injected_bytes ?? Buffer.byteLength(prompt, 'utf8'),
           });
         } else {
           outcomes.push({
