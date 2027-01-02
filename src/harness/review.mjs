@@ -29,10 +29,28 @@ export const INITIAL_REVIEW_BOUNDARY_GUIDE =
 export const SIBLING_ASSUMPTION_REVIEW_GUIDE =
   'Whenever you find a defect caused by a faulty structural assumption — such as unbounded scope or AST ancestor traversal, mismatched allocation/cleanup ownership, partial cache or state invalidation across multiple representations, or asymmetric option/mode rules — search sibling modules, analyzers, serializers, handlers, and callers across the workspace for parallel implementations of that same assumption and cite every affected site in your findings rather than stopping at the first file.';
 
+export const INTERACTION_REVIEW_GUIDE =
+  'Ask which individually implemented behaviors have never been exercised together: trace at least one cross-feature combination (for example, alias/policy/override inheritance × transitive resolution, downstream serializer/generator, or explain endpoint) and one multi-step lifecycle sequence (interleaved mutation, partial flush/load, error/rollback, and subsequent retry or repeated operation) directly through the production code.';
+
+export const CLAIM_SCOPE_COUNTEREXAMPLE_GUIDE = [
+  'Read <spec> and inspect the diff and the changed production and test files before reading any builder report or obligation checklist below.',
+  'Challenge passing builder tests for claim-vs-test generalization gaps — identify where a passing test proves a narrower case than the specification requires:',
+  '  1. Shared vs partitioned scope/budget: a request-wide, route-wide, or pipeline-wide counter/limit enforced per sub-target (or vice versa) because tests exercise only a single target or database.',
+  '  2. Reused-instance, cache, and concurrency/mode isolation: per-operation counters, caches, worker/parallel execution paths, error flags, or snapshots returning stale results or leaking state across repeated calls after a config/policy change, error, rollback, `async`, or `silent`/option override.',
+  '  3. Caller, owner, and indirect-lookup variation: options/aliases tested only when declaring and consuming callers agree or only through direct indexing, missing conflicting owner values, indirect internal lookups, or exact output inventory from the other caller.',
+  '  4. Alternate structural/recursive entry points & proxy observables: limits or policies enforced on one syntax/entry point while an alternate recursive or nested construct bypasses the guard, or tests checking substring/no-error proxies instead of the exact required output.',
+  '  5. Post-operation quiescence & negative-boundary no-effect: newly created background workers, derived contexts, timers, or session-scoped caches/pointers failing to reach full quiescence or leaving stale state after the call returns or across repeated state flips, or unconfigured, unset, disabled, or rolled-back paths producing side effects (lazy allocations, stale subproject options, or spurious follow-up writes) across any modified public entrypoint.',
+  'When `bash` is available, run small, fast counterexample probes spanning at least two distinct subsystems or execution modes (rather than probing only a single function) and include the exact command and observed vs required output in `evidence`.',
+].join('\n');
+
+export const FINAL_PASS_COUNTEREXAMPLE_DISCIPLINE =
+  'Because no further review pass will inspect edits made after this final review, raise a newly discovered blocking finding ONLY when you have either reproduced the failure with an executed `bash` command in this copy or verified a direct, unambiguous violation of an explicit literal requirement in <spec>; never request speculative refactors on code that already satisfies <spec>.';
+
 export const FOLLOW_UP_AUDIT_GUIDE = [
   INDEPENDENT_FOLLOW_UP_NOTE,
   REVIEW_AUDIT_GUIDE,
   SIBLING_ASSUMPTION_REVIEW_GUIDE,
+  INTERACTION_REVIEW_GUIDE,
   INITIAL_REVIEW_BOUNDARY_GUIDE,
 ].join('\n');
 
@@ -40,15 +58,25 @@ export const FOLLOW_UP_AUDIT_GUIDE = [
 // completely so each pass audits the workspace directly against the original specification.
 export function formatFollowUpReviewGuidance({
   priorFindings = [],
+  uncitedChangedFiles = [],
   isFinalReviewPass = false,
   independent = true,
+  claimScopeCounterexample = false,
 } = {}) {
   if (!priorFindings.length) return '';
   if (independent) {
+    const uncited = claimScopeCounterexample && Array.isArray(uncitedChangedFiles)
+      ? uncitedChangedFiles.filter(Boolean) : [];
+    const uncitedNote = uncited.length > 0
+      ? `Changed non-test files not yet cited in any earlier review pass (audit these files and their boundary/export/caller contracts in full during this pass so defects outside previously repaired modules are not overlooked): ${uncited.slice(0, 8).join(', ')}${uncited.length > 8 ? ` (+${uncited.length - 8} more)` : ''}.`
+      : '';
     return [
       INDEPENDENT_FOLLOW_UP_NOTE,
+      uncitedNote,
       isFinalReviewPass &&
-        'This is the final review pass for this build. Decide from the available evidence and report any concrete specification violations, regressions, or over-claimed tests; leave spec-compliant code as it is and do not raise speculative objections.',
+        (claimScopeCounterexample
+          ? `This is the final review pass for this build. ${FINAL_PASS_COUNTEREXAMPLE_DISCIPLINE}`
+          : 'This is the final review pass for this build. Decide from the available evidence and report any concrete specification violations, regressions, or over-claimed tests; leave spec-compliant code as it is and do not raise speculative objections.'),
     ].filter(Boolean).join('\n');
   }
   const list = priorFindings.map(f => {
@@ -72,12 +100,20 @@ Give the code or command output that shows the problem as "evidence", what goes 
 Use "needs-fix" when there is at least one blocking finding.`;
 }
 
-export function harnessReviewPrompt({ repairReview = false, independentFollowUp = true, siblingSweep = true } = {}) {
+export function harnessReviewPrompt({
+  repairReview = false,
+  independentFollowUp = true,
+  siblingSweep = true,
+  interactionGate = true,
+  claimScopeCounterexample = false,
+} = {}) {
   if (repairReview && !independentFollowUp) return LEGACY_FOLLOW_UP_REVIEW_PROMPT;
   return reviewPrompt([
     repairReview ? INDEPENDENT_FOLLOW_UP_NOTE : 'Judge whether it does what was asked and what it breaks. Read the surrounding code.',
     REVIEW_AUDIT_GUIDE,
+    claimScopeCounterexample && CLAIM_SCOPE_COUNTEREXAMPLE_GUIDE,
     siblingSweep && SIBLING_ASSUMPTION_REVIEW_GUIDE,
+    interactionGate && INTERACTION_REVIEW_GUIDE,
     INITIAL_REVIEW_BOUNDARY_GUIDE,
   ].filter(Boolean).join('\n'));
 }

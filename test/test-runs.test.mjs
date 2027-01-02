@@ -94,6 +94,7 @@ test('a masked exit code needs runner totals at the end of the output', () => {
     ['cargo test | tail', 'test result: ok. 5 passed; 0 failed; 0 ignored', true],
     ['cargo test --no-fail-fast | tail', 'test result: ok. 5 passed; 0 failed; 0 ignored', null],
     ['go test ./... | tail', 'ok  \tx/b\t0.184s', true],
+    ['go test ./... | tail', 'FAIL\tx/a\t0.002s\nok  \tx/b\t0.184s', false],
     ['go test ./... | tail', 'ok  \tx/b\t0.184s\nFAIL', false],
   ]) assert.equal(result(command, output), expected, `${command}: ${output}`);
 
@@ -671,6 +672,14 @@ test('a check that passed and then failed only once holds the finish, but not a 
     ['a failure without an edit', [['a', pass], ['a', fail]], 'a', []],
     ['a trial change that was undone', [['a', pass], ['b', fail]], 'a', []],
     ['a whole suite that names the narrow tests', [['a', pass, narrow], ['b', fail, narrow], ['c', `✔ signup (1ms)\n${pass}`]], 'c', []],
+    ['a pass inside a longer command', [['a', 'ok  \tx/b\t0.1s', 'cd /w && go test ./b'], ['b', 'FAILED TestB', 'cd /w && go test ./b | grep FAIL'],
+      ['c', 'ok  \tx/b\t0.1s', 'cd /w && go test ./a && go test ./b']], 'c', []],
+    ['a longer command in another folder', [['a', 'ok  \tx/b\t0.1s', 'cd /w && go test ./b'], ['b', 'FAILED TestB', 'cd /w && go test ./b'],
+      ['c', 'ok  \tx/b\t0.1s', 'cd /w && cd sub && go test ./b']], 'c', ['cd /w && go test ./b']],
+    ['a longer command without the check', [['a', 'ok  \tx/b\t0.1s', 'cd /w && go test ./b'], ['b', 'FAILED TestB', 'cd /w && go test ./b'],
+      ['c', 'ok  \tx/b\t0.1s', 'cd /w && go test ./a && go test ./c']], 'c', ['cd /w && go test ./b']],
+    ['a longer command that can skip the check', [['a', 'ok  \tx/b\t0.1s', 'cd /w && go test ./b'], ['b', 'FAILED TestB', 'cd /w && go test ./b'],
+      ['c', 'ok  \tx/b\t0.1s', 'cd /w && go test ./a || go test ./b']], 'c', ['cd /w && go test ./b']],
     ['a whole suite that lacks a narrow test', [['a', pass, narrow], ['b', fail, narrow], ['c', '✔ login (1ms)']], 'c', [narrow]],
   ]) {
     const engine = createEngine({ packs, registry, capabilities, mode: 'active' });
@@ -698,6 +707,26 @@ test('a check that passed and then failed only once holds the finish, but not a 
     const second = finish();
     assert.equal(second.actions.some(({ action_type }) => action_type === 'refuse'), false, `${name}: one refusal for each state`);
     assert.equal(second.remaining_gaps?.length ?? 0, held.length, name);
+  }
+});
+
+// node --test --test-name-pattern='green-checkpoint chain' test/test-runs.test.mjs
+test('green-checkpoint chain recovery distinguishes persistent shell changes from local assignments', () => {
+  const check = 'go test ./b';
+  for (const [prefix, held] of [
+    ['CI=1 go test ./a', false],
+    ['GOFLAGS=-run=TestOther', true],
+    ['declare -x GOFLAGS=-run=TestOther', true],
+    ['command cd sub', true],
+    ['builtin exit 0', true],
+    ['source .venv/bin/activate && go test ./a', true],
+    ['printf -v GOFLAGS %s -run=TestOther && go test ./a', true],
+  ]) {
+    const checks = new Map();
+    recordTestRun(checks, { command: check, passed: true });
+    recordTestRun(checks, { command: check, passed: false });
+    recordTestRun(checks, { command: `${prefix} && ${check}`, passed: true });
+    assert.equal(checks.get(testCheckKey(check)).failing, held, prefix);
   }
 });
 

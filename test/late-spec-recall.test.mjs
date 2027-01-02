@@ -16,6 +16,7 @@ import {
   isCandidateSpecPath,
 } from '../src/adapters/pi/index.mjs';
 import { isGuardEnabled, resolveQuietBuildDisabledRules } from '../src/config/builtin-guards.mjs';
+import { getCustomBehavioralOverrides, setCustomBehavioralOverrides } from '../src/config/family-policy.mjs';
 import { createEngine } from '../src/core/index.mjs';
 import { createDefaultRegistry } from '../src/detectors/index.mjs';
 import {
@@ -26,6 +27,8 @@ import {
 } from '../src/harness/review.mjs';
 import { runSession } from '../src/harness/session.mjs';
 import { formatCertificationAuditBlock } from '../src/junior-protocol.mjs';
+import { createTrustStore, discoverPacks, enginePackOptions, resolvePacks } from '../src/packs/index.mjs';
+import { metricsFromEvents } from '../src/run-metrics.mjs';
 
 function makeRepo(t, files = {}) {
   const outer = realpathSync(mkdtempSync(join(tmpdir(), 'modulator-spec-recall-')));
@@ -385,4 +388,200 @@ test('independent-followup-review withholds prior findings for a fresh audit and
       followUpUserMsg.indexOf('Make add(a, b) return a + b.'),
     'disabling independent-followup-review restores legacy priorFindings-before-task ordering',
   );
+});
+
+// node --test --test-name-pattern='Pi counts a stale spec refusal' test/late-spec-recall.test.mjs
+test('Pi counts a stale spec refusal and its UTF-8 bytes once before review', async (t) => {
+  const previous = getCustomBehavioralOverrides();
+  t.after(() => setCustomBehavioralOverrides(previous));
+  setCustomBehavioralOverrides([{
+    pattern: '*',
+    traits: { buildTempo: 'marathoner', contextDecayProfile: 'constraint_dropper' },
+  }]);
+
+  const spec = 'café/spec.md';
+  const { cwd, outer, write } = makeRepo(t, { [spec]: 'Export a constant.', 'src/value.js': '' });
+  const registry = createDefaultRegistry();
+  const reviewRunner = t.mock.fn(async () => ({ verdict: 'pass', findings: [] }));
+  const adapter = createPiAdapter({
+    cwd, scratchDir: join(outer, 'scratch'), registry, mode: 'active', allowReviewCalls: true, reviewRunner,
+  });
+  const trustStore = createTrustStore({ stateDir: join(outer, 'state') });
+  const discovered = discoverPacks({ repoPath: cwd, stacks: [], detectStacks: false, registry });
+  const resolved = resolvePacks(discovered.packs, {
+    registry,
+    capabilities: adapter.getCapabilities(),
+    trustStore,
+    repoPath: cwd,
+    model: 'openrouter-meta/meta/muse-ember-1.1',
+    sessionId: 'sprinter-recall',
+  });
+  const engine = createEngine({
+    ...enginePackOptions(discovered, resolved),
+    registry,
+    capabilities: adapter.getCapabilities(),
+  });
+  const controller = createPiHookController({
+    adapter, engine, cwd, role: 'build', mode: 'active', disabledRules: ['rothermel-verify'],
+  });
+  await controller.onSessionStart();
+  await controller.onTurnStart({ turnIndex: 1 });
+  const read = { toolCallId: 'read', toolName: 'read', input: { path: spec } };
+  await controller.onToolCall(read);
+  await controller.onToolResult({ ...read, isError: false, content: [{ type: 'text', text: 'Export a constant.' }] });
+  await controller.onTurnStart({ turnIndex: 2 });
+  const edit = {
+    toolCallId: 'write',
+    toolName: 'write',
+    input: { path: 'src/value.js', content: 'export const value = 1;' },
+  };
+  await controller.onToolCall(edit);
+  write(edit.input.path, edit.input.content);
+  await controller.onToolResult({ ...edit, isError: false, content: [] });
+  for (let turnIndex = 3; turnIndex <= 17; turnIndex++) await controller.onTurnStart({ turnIndex });
+
+  const result = await controller.onFinishAttempt({ finish_kind: 'completion_tool', review_brief: 'Done' });
+  assert.equal(result.hold, 'spec_recall');
+  assert.equal(reviewRunner.mock.callCount(), 0);
+  assert.ok(result.reason.includes(spec));
+
+  const metrics = metricsFromEvents([{
+    type: 'message_end',
+    message: {
+      role: 'toolResult',
+      toolName: 'modulator_complete_build',
+      isError: true,
+      details: { ok: false, refused: result.refused, ruleIds: result.ruleIds ?? [] },
+      content: [{ type: 'text', text: result.reason }],
+    },
+  }]);
+  assert.deepEqual(metrics.acted, { 'late-spec-recall': 1 });
+  assert.equal(metrics.interventionCount, 1);
+  assert.equal(metrics.injectedBytes, Buffer.byteLength(result.reason, 'utf8'));
+});
+
+test('sprinter-closeout-spec-recall stays silent mid-build on Ember, holds once at closeout on >=18-turn stale builds, and re-arms rothermel-verify per repair round', async (t) => {
+  const { cwd, outer, write } = makeRepo(t, {
+    'spec.md': '# Spec\nExport `compute`.\n',
+    'src/app.mjs': 'export function compute(x) { return x; }\n',
+    'test/app.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { compute } from '../src/app.mjs';\ntest('ok', () => assert.equal(compute(1), 1));\n",
+  });
+  const registry = createDefaultRegistry();
+  let reviewCalls = 0;
+  const reviewRunner = async () => {
+    reviewCalls += 1;
+    if (reviewCalls === 1) {
+      return {
+        verdict: 'needs-fix',
+        findings: [{ severity: 'blocking', path: 'src/app.mjs', line: 1, summary: 'Double input' }],
+      };
+    }
+    return { verdict: 'pass', findings: [] };
+  };
+  const adapter = createPiAdapter({
+    cwd, scratchDir: join(outer, 'scratch'), registry, mode: 'active', allowReviewCalls: true, reviewRunner,
+  });
+  const trustStore = createTrustStore({ stateDir: join(outer, 'state') });
+  const discovered = discoverPacks({ repoPath: cwd, stacks: [], detectStacks: false, registry });
+  const resolved = resolvePacks(discovered.packs, {
+    registry,
+    capabilities: adapter.getCapabilities(),
+    trustStore,
+    repoPath: cwd,
+    model: 'openrouter-meta/meta/muse-ember-1.1',
+    sessionId: 'sprinter-recall',
+  });
+  const engine = createEngine({
+    ...enginePackOptions(discovered, resolved),
+    registry,
+    capabilities: adapter.getCapabilities(),
+  });
+  const controller = createPiHookController({
+    adapter, engine, cwd, scratchDir: join(outer, 'scratch'), role: 'build', mode: 'active',
+  });
+  await controller.onSessionStart(
+    { session_id: 'sprinter-recall', role: 'build', mode: 'active', model: 'openrouter-meta/meta/muse-ember-1.1', allowReviewCalls: true },
+    { cwd },
+  );
+
+  // Turn 1: Read spec.md
+  await controller.onTurnStart({ turnIndex: 1 });
+  const r1 = { toolCallId: 'r1', toolName: 'read', input: { path: 'spec.md' } };
+  await controller.onToolCall(r1);
+  await controller.onToolResult({ ...r1, isError: false, content: [{ type: 'text', text: '# Spec' }] });
+
+  // Turn 2: Edit src/app.mjs
+  await controller.onTurnStart({ turnIndex: 2 });
+  const e1 = { toolCallId: 'e1', toolName: 'edit', input: { path: 'src/app.mjs', oldText: 'return x;', newText: 'return x + 1;' } };
+  await controller.onToolCall(e1);
+  write('src/app.mjs', 'export function compute(x) { return x + 1; }\n');
+  await controller.onToolResult({ ...e1, isError: false, content: [{ type: 'text', text: 'ok' }] });
+
+  // Advance to turn 18 and run passing tests: mid-build post-green spec recall MUST stay silent on sprinter Ember,
+  // and workbench-falsification-check fires at most once across multiple edits/test runs.
+  for (let turnIndex = 3; turnIndex <= 18; turnIndex++) await controller.onTurnStart({ turnIndex });
+  const b1 = { toolCallId: 'b1', toolName: 'bash', input: { command: 'node --test test/app.test.mjs' } };
+  await controller.onToolCall(b1);
+  const b1Res = await controller.onToolResult({
+    ...b1, isError: false, exitCode: 0, content: [{ type: 'text', text: '✔ ok\nℹ tests 1\nℹ pass 1\nℹ fail 0' }],
+  });
+  const b1Text = b1Res?.content?.map((c) => c.text).join('\n') ?? '';
+  assert.doesNotMatch(b1Text, /\[late-spec-recall\]/);
+  assert.match(b1Text, /\[workbench-falsification-check\]/);
+
+  // Second edit without running tests: first finish holds on rothermel-verify (`rothermelRefusals` -> 1)
+  await controller.onTurnStart({ turnIndex: 19 });
+  const e2 = { toolCallId: 'e2', toolName: 'edit', input: { path: 'src/app.mjs', oldText: 'x + 1', newText: 'x + 2' } };
+  await controller.onToolCall(e2);
+  write('src/app.mjs', 'export function compute(x) { return x + 2; }\n');
+  await controller.onToolResult({ ...e2, isError: false, content: [{ type: 'text', text: 'ok' }] });
+
+  const fRothermel1 = await controller.onFinishAttempt({ finish_kind: 'completion_tool' }, { cwd });
+  assert.equal(fRothermel1.hold, 'verify');
+
+  // Run tests again -> `[workbench-falsification-check]` must NOT fire a second time!
+  const b2 = { toolCallId: 'b2', toolName: 'bash', input: { command: 'node --test test/app.test.mjs' } };
+  await controller.onToolCall(b2);
+  const b2Res = await controller.onToolResult({
+    ...b2, isError: false, exitCode: 0, content: [{ type: 'text', text: '✔ ok\nℹ tests 1\nℹ pass 1\nℹ fail 0' }],
+  });
+  const b2Text = b2Res?.content?.map((c) => c.text).join('\n') ?? '';
+  assert.doesNotMatch(b2Text, /\[workbench-falsification-check\]/);
+
+  // Next finish holds ONCE on sprinter-closeout-spec-recall before Review #1!
+  const fRecall = await controller.onFinishAttempt({ finish_kind: 'completion_tool' }, { cwd });
+  assert.equal(fRecall.hold, 'spec_recall');
+  assert.deepEqual(fRecall.ruleIds, ['sprinter-closeout-spec-recall']);
+  assert.equal(reviewCalls, 0);
+
+  // Re-read spec.md -> Review #1 runs and returns `needs-fix` (re-arming `rothermelRefusals` to 0!)
+  const r2 = { toolCallId: 'r2', toolName: 'read', input: { path: 'spec.md' } };
+  await controller.onToolCall(r2);
+  await controller.onToolResult({ ...r2, isError: false, content: [{ type: 'text', text: '# Spec' }] });
+
+  const fRev1 = await controller.onFinishAttempt({ finish_kind: 'completion_tool' }, { cwd });
+  assert.equal(fRev1.refused, true);
+  assert.equal(reviewCalls, 1);
+
+  // Post-review repair edit WITHOUT re-running tests MUST be caught by re-armed rothermel-verify!
+  await controller.onTurnStart({ turnIndex: 20 });
+  const e3 = { toolCallId: 'e3', toolName: 'edit', input: { path: 'src/app.mjs', oldText: 'x + 2', newText: 'x * 2' } };
+  await controller.onToolCall(e3);
+  write('src/app.mjs', 'export function compute(x) { return x * 2; }\n');
+  await controller.onToolResult({ ...e3, isError: false, content: [{ type: 'text', text: 'ok' }] });
+
+  const fPostRepairUnchecked = await controller.onFinishAttempt({ finish_kind: 'completion_tool', fixed_findings: [1] }, { cwd });
+  assert.equal(fPostRepairUnchecked.hold, 'verify');
+  assert.equal(reviewCalls, 1);
+
+  // Run tests after repair -> Review #2 approves!
+  const b3 = { toolCallId: 'b3', toolName: 'bash', input: { command: 'node --test test/app.test.mjs' } };
+  await controller.onToolCall(b3);
+  await controller.onToolResult({
+    ...b3, isError: false, exitCode: 0, content: [{ type: 'text', text: '✔ ok\nℹ tests 1\nℹ pass 1\nℹ fail 0' }],
+  });
+
+  const fAccepted = await controller.onFinishAttempt({ finish_kind: 'completion_tool', fixed_findings: [1] }, { cwd });
+  assert.equal(fAccepted.accepted, true);
+  assert.equal(reviewCalls, 2);
 });

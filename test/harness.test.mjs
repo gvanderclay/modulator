@@ -276,6 +276,9 @@ test('a mixed repair reports the rejection and sends only the numbered fix for r
   const { complete, contexts } = scripted([fix('*'), text('Done.'), text(review), fix('+'), REJECTION, text(followUp)]);
   const result = await build(setup(t), complete, legacyReview);
   assert.equal(result.outcome, 'finished', result.reason);
+  const repair = contexts[3].messages.at(-1).content;
+  assert.match(repair, /Rejected <number>:/);
+  assert.doesNotMatch(repair, /rejected_findings/);
   assert.equal(result.reviewed, true);
   assert.equal(result.rejected_findings?.length, 1);
   const [rejection] = result.rejected_findings;
@@ -292,6 +295,9 @@ test('an advisory-only repair carries the finding the builder had to answer', as
   const { complete, contexts } = scripted([fix('*'), text('Done.'), text(review), fix('+'), text('Fixed.'), text(PASS)]);
   const result = await build(setup(t), complete, legacyReview);
   assert.equal(result.outcome, 'finished', result.reason);
+  const repair = contexts[3].messages.at(-1).content;
+  assert.match(repair, /answer every finding/i);
+  assert.doesNotMatch(repair, /non-blocking/i);
   assert.match(contexts[5].messages[0].content, /^1\. Wrong sign$/m);
 });
 
@@ -327,7 +333,7 @@ test('rejecting a finding does not excuse a later change that no review covered'
 test('a finish gate that is still open is blocked, not finished', async t => {
   const { complete } = scripted([
     bash(`printf '<<<<<<< HEAD\\nexport const add = 1;\\n=======\\n>>>>>>> x\\n' > add.mjs`), bash('git diff HEAD'),
-    text('Done.'), text('Still done.'), text(PASS),
+    text('Done.'), text('Still done.'), text('Still done.'), text(PASS),
   ]);
   const result = await build(setup(t), complete);
   assert.equal(result.outcome, 'blocked');
@@ -1180,6 +1186,20 @@ test('a TypeScript change from messages alone still needs a check', async t => {
 });
 
 // node --test --test-name-pattern='a resumed repair' test/harness.test.mjs
+test('a resumed repair uses the harness rejection format and reports unavailable checks', async t => {
+  const repo = setup(t);
+  await build(repo, scripted([fix('*'), text('Done.'), text(REJECT)]).complete, { maxTurns: 2 });
+  const repair = scripted([fix('+'), text('Fixed.'), text(PASS)]);
+  const result = await resume(repo, repair.complete);
+  const feedback = repair.contexts[1].messages.at(-1).content.map(block => block.text).join('\n');
+  assert.match(feedback, /repair-repro-before-edit/);
+  assert.match(feedback, /Rejected <number>:/);
+  assert.doesNotMatch(feedback, /rejected_findings/);
+  assert.ok(result.unrestored_checks.includes('pre-review-probe-ratchet'));
+  assert.ok(result.unrestored_checks.includes('repair-repro-before-edit'));
+  assert.equal(result.outcome, 'finished', result.reason);
+});
+
 test('a resumed repair gets the follow-up review deadline', async t => {
   const repo = setup(t);
   await build(repo, scripted([fix('*'), text('Done.'), text(REJECT)]).complete, { maxTurns: 2 });
@@ -1198,6 +1218,7 @@ test('a resumed repair gets the follow-up review deadline', async t => {
   await controller.onTurnStart();
   await controller.onFinishAttempt({ finish_kind: 'stop' });
   assert.deepEqual(requests, [{ followUp: true, maxElapsedMs: null }]);
+  assert.equal(controller.getState().repairReproGate.active, false);
 });
 
 test('a continued session keeps its review count and open findings', async t => {
@@ -1223,7 +1244,7 @@ for (const [limit, passes] of [[0.75, 2], [0.60, 1]]) {
 
     const repair = scripted([fix('+'), text('Fixed.')]);
     const reviewer = scripted([text(PASS)]);
-    const result = await resume(repo, reviewer.complete, { repairComplete: repair.complete });
+    const result = await resume(repo, reviewer.complete, { repairComplete: repair.complete, ...legacyReview });
     assert.equal(repair.contexts.length, 2, 'continue uses the repair policy');
     assert.match(repair.contexts[0].messages.at(-1).content, /multiplies/);
     assert.equal(reviewer.contexts.length, passes - 1, 'the completed review consumed one pass');

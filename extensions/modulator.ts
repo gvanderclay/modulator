@@ -34,9 +34,34 @@ import {
 	checkoutRoot,
 	createPiAdapter,
 	createPiHookController,
+	formatBoundaryPurityAuditBlock,
+	formatContainerInheritanceAuditBlock,
+	formatContextVariationAuditBlock,
 	formatContradictoryEvidenceAuditBlock,
+	formatConvergentPathAuditBlock,
+	formatDiscoveredPathAuditBlock,
+	formatEvaluatorParityAuditBlock,
+	formatExceptionAndCachedDelegateAuditBlock,
+	formatExpectedOutputFormatAuditBlock,
+	formatExternalConsumerContractAuditBlock,
+	formatF0MatrixInteractionChecklist,
+	formatFalsificationContractAuditBlock,
+	formatHiddenSymbolAndReasonPairAuditBlock,
+	formatIndependentObserverAuditBlock,
+	formatInteractionCoverageAuditBlock,
+	formatLifecycleAndProvenanceAuditBlock,
+	formatPartialLoadWriteSetAuditBlock,
+	formatPostF0PreservationAuditBlock,
+	formatProbeRatchetAuditBlock,
+	formatRecursionCutoffAuditBlock,
+	formatRepresentationConsumerAuditBlock,
+	formatSetupWeakeningAndMaskingAuditBlock,
+	formatSiblingContinuationAuditBlock,
+	formatSiblingSearchAuditBlock,
+	formatSnapshotRollbackAuditBlock,
+	formatVerificationIntegrityAuditBlock,
+	formatWorkbenchSoftFailureAuditBlock,
 	inspectModifiedHeadTestFiles,
-	isChangedInGit,
 	isPathOutsideCheckout,
 	sha256Prefixed,
 } from "../src/adapters/pi/index.mjs";
@@ -45,7 +70,6 @@ import { effectiveReviewVerdict } from "../src/adapters/pi/isolated-review.mjs";
 import {
 	createPiEventStore,
 	defaultEventsDir,
-	extractPathFromInput,
 	roleAndPhase,
 } from "../src/adapters/pi/pi-hooks.mjs";
 import {
@@ -74,7 +98,6 @@ import { resolveSessionConfig } from "../src/config/resolve-config.mjs";
 import { isSelfReference, loadUserConfig, parseWitnessModels, resolveWitnessModel } from "../src/config/user-config.mjs";
 import { computePackDigest } from "../src/contracts/index.mjs";
 import { createEngine } from "../src/core/index.mjs";
-import { EDIT_TOOLS, RE_SOURCE_FILE } from "../src/detectors/helpers.mjs";
 import { createDefaultRegistry } from "../src/detectors/index.mjs";
 import { createModulatorSession } from "../src/engine.mjs";
 import {
@@ -419,7 +442,7 @@ const completeBuildParameters = Type.Object({
 	fixed_findings: Type.Optional(
 		Type.Array(Type.Number(), {
 			description:
-				"After a needs-fix review with several findings, the numbers of the findings that your changes fix.",
+				"After a needs-fix review with several findings, the 1-based numbers of the findings that your changes fix (e.g. [2, 3]). Prose in summary never closes findings.",
 		}),
 	),
 	rejected_findings: Type.Optional(
@@ -435,7 +458,42 @@ const completeBuildParameters = Type.Object({
 			}),
 			{
 				description:
-					"After a needs-fix review, give exactly one of requirement or evidence per rejected finding. The user sees each rejection.",
+					"After a needs-fix review, give structured entries with finding and either requirement or evidence for each rejected finding. Prose in summary never closes findings. The user sees each rejection.",
+			},
+		),
+	),
+	ruled_out_siblings: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional checkout-relative paths from earlier multi-file searches that you inspected around the matched lines (or cited via path:line in notes) and confirmed consume the updated result safely.",
+		}),
+	),
+	reconciled_baseline_tests: Type.Optional(
+		Type.Array(
+			Type.Object({
+				test_file: Type.String({
+					description: "Repository-relative path to the modified HEAD test or fixture file.",
+				}),
+				case_name: Type.Optional(
+					Type.String({
+						description:
+							"Specific baseline test case name when justifying a changed expectation on a previously failing case.",
+					}),
+				),
+				spec_quote: Type.String({
+					description:
+						"Exact verbatim quote from the specification or user request requiring that baseline expectation change.",
+				}),
+				before_after: Type.Optional(
+					Type.String({
+						description:
+							"Specific before -> after consequence on that existing HEAD fixture explaining why the quoted clause mandates changing its expected output rather than preserving existing behavior.",
+					}),
+				),
+			}),
+			{
+				description:
+					"Optional requirement-backed justifications when the specification explicitly requires changing an existing HEAD test expectation (include before_after stating the specific before -> after consequence on that case).",
 			},
 		),
 	),
@@ -581,7 +639,6 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		// v2 runtime state
 		let v2Role: V2Role = "chat";
-		let v2ChatChosen = false; // The user asked for chat, so it is not just the default.
 		let v2Mode: V2Mode = "active";
 		let v2Stacks: string[] | null = null; // Null when nobody chose, so detection applies.
 		let v2AllowReviewCalls = true;
@@ -611,6 +668,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		let v2ReconciledObligations: any[] = [];
 		let v2ReconciledBaselineTests: { test_file: string; spec_quote: string; diffDigest: string }[] = [];
 		let v2LastCertification: any = null;
+		let v2RejectedCertificationDrafts: any[] = [];
 		let v2ReconstructedGateRefused = false;
 		const resetV2ObligationLedger = () => {
 			v2MatrixIds = [];
@@ -619,6 +677,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			v2ReconciledObligations = [];
 			v2ReconciledBaselineTests = [];
 			v2LastCertification = null;
+			v2RejectedCertificationDrafts = [];
 			v2ReconstructedGateRefused = false;
 		};
 		let previousReviewPasses = 0;
@@ -771,6 +830,11 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					ctx.ui.setStatus("modulator", "modulator: off");
 					return;
 				}
+				if (v2Role === "chat") {
+					shownStatus = "";
+					ctx.ui.setStatus("modulator", undefined);
+					return;
+				}
 				const work = describeWork();
 				shownStatus = JSON.stringify(work);
 				const modeTag = v2Mode === "silent" ? " [silent]" : "";
@@ -911,27 +975,6 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		const canSelfReview = (): boolean =>
 			Boolean(v2Adapter?.getAllowReviewCalls() && v2Resolution.activeRules.some(({ rule }: any) => rule.do.review));
 
-		/** Tell the user once per session that nothing checks the code the agent edits in the default role. */
-		const tellChecksOff = (event: ToolResultEvent, ctx: ExtensionContext) => {
-			if (engineKind !== "v2" || !v2Controller || v2Mode !== "active" || v2ReviewDepth > 0) return;
-			if (v2Role !== "chat" || v2ChatChosen || event.isError || !EDIT_TOOLS.has(event.toolName)) return;
-			// A program reads JSON output, for example the parent of a subagent.
-			if (ctx.mode === "json") return;
-			const path = extractPathFromInput(event.input);
-			if (!path || !RE_SOURCE_FILE.test(path)) return;
-			// Kept in the session's own entries, so reloading or resuming it does not repeat the notice.
-			if (ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === CHAT_NOTICE_ENTRY)) return;
-			if (!isChangedInGit(ctx.cwd, path)) return;
-
-			const [build, noReview] = ctx.hasUI
-				? ["/modulator build", "/modulator review-off"]
-				: ["--modulator-role build", "--modulator-no-review"];
-			const reviews = canSelfReview();
-			warn(ctx, `modulator: the build checks are off in chat. Use ${build} to turn them on${
-				reviews ? `; it can also run two self-reviews and up to two more to check repairs, billed by your provider, unless you use ${noReview}` : ""}.`);
-			pi.appendEntry(CHAT_NOTICE_ENTRY, { reviews });
-		};
-
 		/** Tell the user once per session, when a build starts, that it can start a billed review. */
 		const tellReviewBilled = (ctx: ExtensionContext) => {
 			if (engineKind !== "v2" || !v2Controller || v2Role !== "build" || v2Mode !== "active" || v2ReviewDepth > 0) return;
@@ -941,15 +984,6 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				entry.customType === CHAT_NOTICE_ENTRY && (entry.data as { reviews?: boolean })?.reviews);
 			if (told || wasShown(ctx, "review")) return;
 			showLine(activityLine("this build can run two self-reviews and up to two more to check repairs. Your provider bills each review. Use /modulator review-off to skip reviews"), { once: "review" });
-		};
-
-		/** Tell the user once in each new session that Modulator runs, and how to start. */
-		const tellOn = (ctx: ExtensionContext) => {
-			if (!v2Controller || v2Mode !== "active" || v2ReviewDepth > 0) return;
-			if (wasShown(ctx, "on") || ctx.sessionManager.getEntries().some((entry) => entry.type === "message")) return;
-			// The skills are absent if the user loads only the extension or turns skill commands off.
-			const hasSkill = pi.getCommands().some(({ name }) => name === "skill:modulator-spec");
-			showLine(activityLine(`on. ${hasSkill ? "Start with /skill:modulator-spec <goal>" : "Use /modulator build to turn the build checks on"}`), { once: "on" });
 		};
 
 		const stopV2 = () => {
@@ -997,7 +1031,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		const configureV2 = async (
 			ctx: ExtensionContext,
-			{ explicitMode = null }: { explicitMode?: V2Mode | null } = {},
+			{ explicitMode = null, switchedFromChat = false }: { explicitMode?: V2Mode | null; switchedFromChat?: boolean } = {},
 		) => {
 			lastCtx = ctx;
 			v2FinishAccepted = false;
@@ -1093,33 +1127,71 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			const reviewer = reviewModel ? splitThinking(reviewModel) : null;
 			const currentReviewAuditBlock = (reviewParams?: any) => {
 				const currentModelLabel = formatModelLabel(ctx.model);
-				const blocks: string[] = [];
+				const rawBlocks: string[] = [];
+				const activeAuditGuards: string[] = [];
+				const pushAudit = (guardId: string, blockText: string) => {
+					if (!blockText) return;
+					activeAuditGuards.push(guardId);
+					rawBlocks.push(blockText);
+				};
+				const blocks = {
+					push(blockText: string) {
+						if (!blockText) return;
+						if (/^Contradictory\b/i.test(blockText)) activeAuditGuards.push("contradictory-evidence-ledger");
+						else if (/^(?:Pre-review|\[late-edit-branch-scope-gap\])/i.test(blockText)) activeAuditGuards.push("pre-review-probe-ratchet");
+						else if (/^(?:Workbench|\[workbench-soft-failure)/i.test(blockText)) activeAuditGuards.push("workbench-soft-failure-guard");
+						rawBlocks.push(blockText);
+					},
+					join: (sep: string) => rawBlocks.join(sep),
+				};
+				const retractionAuditOn = isGuardEnabled("certification-retraction-audit", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				});
 				if (isGuardEnabled("immutable-obligation-ledger", {
 					model: currentModelLabel,
 					disabledRules: effectiveDisabledRules,
 				})) {
-					const evidence = v2Controller?.getState?.()?.verificationEvidence;
+					const controllerState = v2Controller?.getState?.();
+					const evidence = controllerState?.verificationEvidence;
 					const ledger = reconstructVerificationLedger({
 						initialMatrixRows: v2InitialMatrixRows,
 						currentMatrixRows: v2MatrixRows,
 						reconciledObligations: v2ReconciledObligations,
 						cwd: ctx.cwd,
+						baseRef: controllerState?.reviewBaseSha ?? "HEAD",
+						certification: v2LastCertification,
 						workbenchDir: evidence?.workbenchDir ?? null,
 						passingCommands: evidence?.passingCommands ?? [],
 						passingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
 						editedPaths: evidence?.editedPaths ?? [],
+						specText: activeSpec?.markdown ?? null,
+						patchRevision: controllerState?.lastObservedRevision ?? null,
 					});
 					const obBlock = formatObligationEvidenceAuditBlock(ledger, {
 						certification: v2LastCertification,
 						cwd: ctx.cwd,
+						fanOutChallenge: isGuardEnabled("certification-fanout-challenge", {
+							model: currentModelLabel,
+							disabledRules: effectiveDisabledRules,
+						}),
+						rejectedDrafts: retractionAuditOn ? v2RejectedCertificationDrafts : [],
+						specText: retractionAuditOn ? (activeSpec?.markdown ?? null) : null,
 					});
-					if (obBlock) blocks.push(obBlock);
+					pushAudit("immutable-obligation-ledger", obBlock);
 				} else if (isGuardEnabled("certification-semantic-audit", {
 					model: currentModelLabel,
 					disabledRules: effectiveDisabledRules,
 				})) {
-					const certBlock = formatCertificationAuditBlock(v2LastCertification, v2MatrixRows, ctx.cwd);
-					if (certBlock) blocks.push(certBlock);
+					const certBlock = formatCertificationAuditBlock(v2LastCertification, v2MatrixRows, ctx.cwd, {
+						fanOutChallenge: isGuardEnabled("certification-fanout-challenge", {
+							model: currentModelLabel,
+							disabledRules: effectiveDisabledRules,
+						}),
+						rejectedDrafts: retractionAuditOn ? v2RejectedCertificationDrafts : [],
+						specText: retractionAuditOn ? (activeSpec?.markdown ?? null) : null,
+					});
+					pushAudit("certification-semantic-audit", certBlock);
 				}
 				if (isGuardEnabled("contradictory-evidence-ledger", {
 					model: currentModelLabel,
@@ -1129,10 +1201,194 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						remainingGaps: reviewParams?.remainingGaps ?? null,
 						reconciledTestFiles: v2ReconciledBaselineTests,
 					});
-					const ceBlock = formatContradictoryEvidenceAuditBlock(ceSnapshot);
+					const ceBlock = formatContradictoryEvidenceAuditBlock(ceSnapshot, {
+						specText: activeSpec?.markdown ?? "",
+					});
 					if (ceBlock) blocks.push(ceBlock);
 				}
-				return blocks.join("\n\n");
+				const probeRatchetOn = isGuardEnabled("pre-review-probe-ratchet", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				});
+				const probeDriftAuditOn = isGuardEnabled("probe-drift-review-audit", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				});
+				if (probeRatchetOn || probeDriftAuditOn) {
+					const prBlock = formatProbeRatchetAuditBlock(v2Controller?.evaluateProbeRatchet?.(), {
+						includeSetupChanges: probeDriftAuditOn,
+					});
+					pushAudit(probeRatchetOn ? "pre-review-probe-ratchet" : "probe-drift-review-audit", prBlock);
+				}
+				if (isGuardEnabled("workbench-soft-failure-guard", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const wsfBlock = formatWorkbenchSoftFailureAuditBlock(
+						v2Controller?.evaluateWorkbenchSoftFailures?.(),
+					);
+					if (wsfBlock) blocks.push(wsfBlock);
+				}
+				if (isGuardEnabled("sibling-search-tracker", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const ssBlock = formatSiblingSearchAuditBlock(v2Controller?.evaluateSiblingSearch?.());
+					pushAudit("sibling-search-tracker", ssBlock);
+				}
+				const guardOptions = { model: currentModelLabel, disabledRules: effectiveDisabledRules };
+				const integrity = isGuardEnabled("verification-integrity", guardOptions);
+				const breadth = isGuardEnabled("repetitive-new-test-breadth", guardOptions);
+				if (integrity || breadth) {
+					const snapshot = v2Controller?.evaluateVerificationIntegrity?.();
+					if (integrity) {
+						pushAudit("verification-integrity", formatVerificationIntegrityAuditBlock(snapshot, { breadth: false }));
+					}
+					if (breadth) {
+						pushAudit("repetitive-new-test-breadth", formatVerificationIntegrityAuditBlock(snapshot, { integrity: false }));
+					}
+				}
+				if (isGuardEnabled("discovered-path-radar", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const dpBlock = formatDiscoveredPathAuditBlock(v2Controller?.evaluateDiscoveredPathRadar?.());
+					pushAudit("discovered-path-radar", dpBlock);
+				}
+				if (isGuardEnabled("falsification-contract-audit", guardOptions)) {
+					const activeRows = v2MatrixRows.length > 0 ? v2MatrixRows : v2InitialMatrixRows;
+					const fcBlock = formatFalsificationContractAuditBlock(
+						v2Controller?.evaluateFalsificationContracts?.({
+							specText: activeSpec?.markdown ?? null,
+							matrixRows: activeRows,
+						}),
+					);
+					pushAudit("falsification-contract-audit", fcBlock);
+				}
+				if (isGuardEnabled("representation-consumer-sweep", guardOptions)) {
+					const rcBlock = formatRepresentationConsumerAuditBlock(
+						v2Controller?.evaluateRepresentationConsumers?.(),
+					);
+					pushAudit("representation-consumer-sweep", rcBlock);
+				}
+				if (isGuardEnabled("context-variation-falsification", guardOptions)) {
+					const cvBlock = formatContextVariationAuditBlock(
+						v2Controller?.evaluateContextVariation?.(),
+					);
+					pushAudit("context-variation-falsification", cvBlock);
+				}
+				if (isGuardEnabled("test-setup-weakening-audit", guardOptions)) {
+					const swBlock = formatSetupWeakeningAndMaskingAuditBlock(
+						v2Controller?.evaluateSetupWeakening?.(),
+					);
+					pushAudit("test-setup-weakening-audit", swBlock);
+				}
+				if (isGuardEnabled("convergent-path-agreement", guardOptions)) {
+					const cpBlock = formatConvergentPathAuditBlock(
+						v2Controller?.evaluateConvergentPaths?.(),
+					);
+					pushAudit("convergent-path-agreement", cpBlock);
+				}
+				if (isGuardEnabled("snapshot-rollback-fidelity", guardOptions)) {
+					const srBlock = formatSnapshotRollbackAuditBlock(
+						v2Controller?.evaluateSnapshotRollback?.(),
+					);
+					pushAudit("snapshot-rollback-fidelity", srBlock);
+				}
+				if (isGuardEnabled("evaluator-registration-parity", guardOptions)) {
+					const epBlock = formatEvaluatorParityAuditBlock(
+						v2Controller?.evaluateEvaluatorParity?.(),
+					);
+					pushAudit("evaluator-registration-parity", epBlock);
+				}
+				if (isGuardEnabled("recursion-cutoff-audit", guardOptions)) {
+					const rcAuditBlock = formatRecursionCutoffAuditBlock(
+						v2Controller?.evaluateRecursionCutoff?.(),
+					);
+					pushAudit("recursion-cutoff-audit", rcAuditBlock);
+				}
+				if (isGuardEnabled("expected-output-format-validity", guardOptions)) {
+					const eofAuditBlock = formatExpectedOutputFormatAuditBlock(
+						v2Controller?.evaluateExpectedOutputFormat?.(),
+					);
+					pushAudit("expected-output-format-validity", eofAuditBlock);
+				}
+				if (isGuardEnabled("sibling-continuation-audit", guardOptions)) {
+					const scAuditBlock = formatSiblingContinuationAuditBlock(
+						v2Controller?.evaluateSiblingContinuation?.(),
+					);
+					pushAudit("sibling-continuation-audit", scAuditBlock);
+				}
+				if (isGuardEnabled("container-inheritance-audit", guardOptions)) {
+					const ciAuditBlock = formatContainerInheritanceAuditBlock(
+						v2Controller?.evaluateContainerInheritance?.(),
+					);
+					pushAudit("container-inheritance-audit", ciAuditBlock);
+				}
+				if (isGuardEnabled("partial-load-write-set-audit", guardOptions)) {
+					const plAuditBlock = formatPartialLoadWriteSetAuditBlock(
+						v2Controller?.evaluatePartialLoadWriteSet?.(),
+					);
+					pushAudit("partial-load-write-set-audit", plAuditBlock);
+				}
+				if (isGuardEnabled("boundary-purity-audit", guardOptions)) {
+					const bpAuditBlock = formatBoundaryPurityAuditBlock(
+						v2Controller?.evaluateBoundaryPurity?.({ specText: activeSpec?.markdown ?? null }),
+					);
+					pushAudit("boundary-purity-audit", bpAuditBlock);
+				}
+				if (isGuardEnabled("exception-and-cached-delegate-audit", guardOptions)) {
+					const ecAuditBlock = formatExceptionAndCachedDelegateAuditBlock(
+						v2Controller?.evaluateExceptionAndCachedDelegate?.(),
+					);
+					pushAudit("exception-and-cached-delegate-audit", ecAuditBlock);
+				}
+				if (isGuardEnabled("lifecycle-and-provenance-audit", guardOptions)) {
+					const lpAuditBlock = formatLifecycleAndProvenanceAuditBlock(
+						v2Controller?.evaluateLifecycleAndProvenance?.(),
+					);
+					pushAudit("lifecycle-and-provenance-audit", lpAuditBlock);
+				}
+				if (isGuardEnabled("post-f0-preservation-audit", guardOptions)) {
+					const pfpAuditBlock = formatPostF0PreservationAuditBlock(
+						v2Controller?.evaluatePostF0Preservation?.(),
+					);
+					pushAudit("post-f0-preservation-audit", pfpAuditBlock);
+				}
+				if (isGuardEnabled("hidden-symbol-and-reason-pair-audit", guardOptions)) {
+					const hsrAuditBlock = formatHiddenSymbolAndReasonPairAuditBlock(
+						v2Controller?.evaluateHiddenSymbolAndReasonPair?.(),
+					);
+					pushAudit("hidden-symbol-and-reason-pair-audit", hsrAuditBlock);
+				}
+				if (isGuardEnabled("external-consumer-contract-audit", guardOptions)) {
+					const eccAuditBlock = formatExternalConsumerContractAuditBlock(
+						v2Controller?.evaluateExternalConsumerContract?.(),
+					);
+					pushAudit("external-consumer-contract-audit", eccAuditBlock);
+				}
+				if (isGuardEnabled("independent-observer-review-audit", guardOptions)) {
+					const ioAuditBlock = formatIndependentObserverAuditBlock(
+						v2Controller?.evaluateIndependentObserver?.(),
+					);
+					pushAudit("independent-observer-review-audit", ioAuditBlock);
+				}
+				if (isGuardEnabled("requirement-interaction-gate", {
+					model: currentModelLabel,
+					disabledRules: effectiveDisabledRules,
+				})) {
+					const activeRows = v2MatrixRows.length > 0 ? v2MatrixRows : v2InitialMatrixRows;
+					const icBlock = formatInteractionCoverageAuditBlock(
+						v2Controller?.evaluateInteractionCoverage?.({ matrixRows: activeRows }),
+					);
+					pushAudit("requirement-interaction-gate", icBlock);
+				}
+				const joined = blocks.join("\n\n");
+				study?.hooks.onReviewAudit?.({
+					guards: activeAuditGuards,
+					bytes: Buffer.byteLength(joined, "utf8"),
+				});
+				return joined;
 			};
 			const runReview = options.reviewRunner ?? ((params: any) => {
 				const buildThinking = pi.getThinkingLevel();
@@ -1263,6 +1519,13 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				sessionId,
 			});
 			v2Resolution = resolution;
+			// Explain and configuration commands may resolve packs without activating chat.
+			if (v2Role === "chat") {
+				if (!discovered.ok || !resolution.ok) {
+					throw new Error([...new Set([...discovered.errors, ...resolution.errors])].join("; ") || "Pack activation failed");
+				}
+				return;
+			}
 
 			const stopRecords = (err: unknown) => {
 				v2RecordsProblem = `${recordsDir} (${(err as Error).message})`;
@@ -1428,6 +1691,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				witness,
 				specVerifier,
 				getSpecPath: v2ReviewDepth > 0 ? null : () => activeSpec?.realPath ?? activeSpec?.path ?? null,
+				getSpecText: v2ReviewDepth > 0 ? null : () => activeSpec?.markdown ?? null,
 				// The isolated reviewer of a build gets its context from that build.
 				reviewBrief: v2ReviewDepth > 0 ? null : () => buildReviewBrief({
 					cwd: ctx.cwd, specPath: activeSpec?.path, specFailed: Boolean(specError),
@@ -1443,6 +1707,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					model: ctx.model,
 					allowReviewCalls,
 					review_depth: v2ReviewDepth,
+					...(switchedFromChat ? { switchedFromChat: true } : {}),
 				},
 				ctx,
 			);
@@ -1451,7 +1716,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			study?.activated();
 		};
 
-		const initializeV2 = async (ctx: ExtensionContext, settings: { explicitMode: V2Mode | null }) => {
+		const initializeV2 = async (ctx: ExtensionContext, settings: { explicitMode: V2Mode | null; switchedFromChat?: boolean }) => {
 			stopV2();
 			v2Resolution = null;
 			try {
@@ -1614,7 +1879,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				const lines = [
 					`engine: v2`,
 					`mode: ${v2Mode}${v2AllowReviewCalls ? "" : " (review calls disabled)"}`,
-					`role: ${st?.role ?? v2Role} (phase: ${st?.phase ?? v2Role})`,
+					`role: ${st?.role ?? v2Role} (${v2Role === "chat" ? "dormant; invoke /skill:modulator-build or /modulator build to activate" : `phase: ${st?.phase ?? v2Role}`})`,
 					`model: ${modelLabel}`,
 					...(getReviewModel() ? [`review_model: ${getReviewModel()}`] : []),
 					...(reviewShellEnabled() ? [`review_shell: on`] : []),
@@ -1732,7 +1997,30 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						model: modelLabel,
 						disabledRules,
 					});
+					const sprinterAutoCert = isGuardEnabled("sprinter-auto-certification", {
+						model: modelLabel,
+						disabledRules,
+					});
 					let baselineTestRecs = v2ReconciledBaselineTests;
+					if (params.kind === "certification" && sprinterAutoCert) {
+						const scratch = getScratchDir(lastCtx, "modulator-v2-scratch");
+						const artDir = join(scratch, "task-artifacts");
+						const outPath = join(artDir, `certification-${randomUUID()}.json`);
+						if (!isPathOutsideCheckout(outPath, checkoutRoot(lastCtx.cwd))) {
+							throw new Error("Task artifacts must be outside the repository checkout");
+						}
+						mkdirSync(artDir, { recursive: true, mode: 0o700 });
+						writeFileSync(outPath, `${String(params.payload ?? "")}\n`, { flag: "wx", mode: 0o600 });
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Verification evidence is automatically reconstructed from observed repository test execution against your initial matrix obligations (saved note at ${outPath}). Skip further certification calls and invoke modulator_complete_build directly once your repository tests pass.`,
+								},
+							],
+							details: { ok: true, kind: "certification", path: outPath, autoReconstructed: true },
+						};
+					}
 					if (params.kind !== "plan") {
 						const controllerState = v2Controller?.getState?.();
 						const evidence = controllerState?.verificationEvidence;
@@ -1746,12 +2034,17 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 									initialMatrixRows: v2InitialMatrixRows,
 									specText: activeSpec?.markdown ?? null,
 									cwd: lastCtx.cwd,
+									baseRef: controllerState?.reviewBaseSha ?? "HEAD",
 									workbenchDir: evidence?.workbenchDir ?? null,
 									observedPassingCommands: evidence?.passingCommands ?? [],
 									observedPassingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
 									hasEditedFile: Boolean(evidence?.hasEditedFile),
 									enforceImmutableObligations: immutableEnabled,
 									enforceTypedEvidence: immutableEnabled,
+									enforceFanOutChallenge: isGuardEnabled("certification-fanout-challenge", {
+										model: modelLabel,
+										disabledRules,
+									}),
 									modifiedHeadTestFiles: contradictoryEnabled
 										? inspectModifiedHeadTestFiles(lastCtx.cwd, {
 											baseRef: controllerState?.reviewBaseSha ?? "HEAD",
@@ -1766,6 +2059,13 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 								},
 						);
 						if (!check.ok) {
+							if (
+								params.kind === "certification" &&
+								check.parsedDraft &&
+								v2RejectedCertificationDrafts.length < 8
+							) {
+								v2RejectedCertificationDrafts.push(structuredClone(check.parsedDraft));
+							}
 							return {
 								content: [{ type: "text", text: check.summary }],
 								details: { ok: false, kind: params.kind, issues: check.issues },
@@ -1802,11 +2102,31 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					v2ReconciledObligations = reconciliations;
 					v2ReconciledBaselineTests = baselineTestRecs;
 					v2LastCertification = certification;
+					const interactionGateOn = isGuardEnabled("requirement-interaction-gate", {
+						model: modelLabel,
+						disabledRules,
+					});
+					const falsificationAuditOn = isGuardEnabled("falsification-contract-audit", {
+						model: modelLabel,
+						disabledRules,
+					});
+					const f0Checklist =
+						params.kind === "matrix" && (interactionGateOn || falsificationAuditOn)
+							? formatF0MatrixInteractionChecklist(interactionGateOn ? matrixRows : [], {
+								specText: activeSpec?.markdown ?? "",
+								includeFalsification: falsificationAuditOn,
+							})
+							: "";
+					const autoCertNote =
+						params.kind === "matrix" && sprinterAutoCert
+							? "Note: Modulator automatically reconstructs verification evidence from your executed repository test runs against these initial obligations — skip manual certification artifacts and call modulator_complete_build directly once all repository tests pass."
+							: "";
+					const tailNotes = [f0Checklist, autoCertNote].filter(Boolean).join("\n\n");
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Recorded ${params.kind} artifact${rows} at ${outPath}`,
+								text: `Recorded ${params.kind} artifact${rows} at ${outPath}${tailNotes ? `\n\n${tailNotes}` : ""}`,
 							},
 						],
 						details: { ok: true, kind: params.kind, path: outPath },
@@ -1876,16 +2196,20 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						const modelLabel = formatModelLabel(lastCtx.model);
 						const disabledRules = v2BuildDisabledRules ?? v2Settings?.disabledRules ?? options.disabledRules ?? [];
 						if (isGuardEnabled("reconstructed-verification-evidence", { model: modelLabel, disabledRules })) {
-							const evidence = v2Controller?.getState?.()?.verificationEvidence;
+							const controllerState = v2Controller?.getState?.();
+							const evidence = controllerState?.verificationEvidence;
 							const ledger = reconstructVerificationLedger({
 								initialMatrixRows: v2InitialMatrixRows,
 								currentMatrixRows: v2MatrixRows,
 								reconciledObligations: v2ReconciledObligations,
 								cwd: lastCtx.cwd,
+								baseRef: controllerState?.reviewBaseSha ?? "HEAD",
+								certification: v2LastCertification,
 								workbenchDir: evidence?.workbenchDir ?? null,
 								passingCommands: evidence?.passingCommands ?? [],
 								passingCommandsSinceLastEdit: evidence?.passingCommandsSinceLastEdit ?? [],
 								editedPaths: evidence?.editedPaths ?? [],
+								specText: activeSpec?.markdown ?? null,
 							});
 							const gate = evaluateReconstructedObligationGate(ledger, {
 								hasEditedFile: Boolean(evidence?.hasEditedFile),
@@ -1918,14 +2242,24 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 							{
 								finish_kind: "completion_tool",
 								signal,
+								summary: params.summary,
+								notes: params.notes,
 								review_brief: reviewBrief,
 								fixed_findings: params.fixed_findings,
 								rejected_findings: params.rejected_findings,
-								reconciled_baseline_tests: v2ReconciledBaselineTests,
+								reconciled_baseline_tests: [
+									...v2ReconciledBaselineTests,
+									...(Array.isArray(params.reconciled_baseline_tests)
+										? params.reconciled_baseline_tests
+										: []),
+								],
+								matrix_rows: v2MatrixRows.length > 0 ? v2MatrixRows : v2InitialMatrixRows,
+								ruled_out_siblings: params.ruled_out_siblings,
 								// Prompt framing and generated labels are not user requirements.
-								requirements: params.rejected_findings?.length
-									? [activeSpec?.markdown, ...(lastCtx ? userMessages(lastCtx, true) : [])]
-									: [],
+								requirements:
+									params.rejected_findings?.length || params.reconciled_baseline_tests?.length
+										? [activeSpec?.markdown, ...(lastCtx ? userMessages(lastCtx, true) : [])]
+										: [],
 							},
 							lastCtx ?? {},
 						);
@@ -1968,6 +2302,9 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 							type: "text",
 							text: [
 								result.incompleteVerification ?? "Build completion accepted.",
+								...(!result.incompleteVerification && result.reviewSkipReason
+									? [`The current changes did not get a self-review: ${result.reviewSkipReason}.`]
+									: []),
 								...(rejected.length
 									? [`Review findings not applied: ${rejected.map((r: any) => r.number).join(", ")}.`]
 									: []),
@@ -2236,7 +2573,6 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					explicitModelSuffix || cliFlagWasPassed(argv, "thinking") ||
 					hasReviewThinkingSuffix(piAgent, ctx.modelRegistry, ctx.model, argv)
 				);
-				v2ChatChosen = parseV2Role(chosenRole, "build") === "chat";
 
 				let explicitMode: V2Mode | null = null;
 				if (roleLower === "off" || rawProfile.toLowerCase() === "off") {
@@ -2248,9 +2584,17 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				v2Settings = null;
 				v2UserConfigTold = false;
 
+				if (v2Role === "chat") {
+					stopV2();
+					v2Resolution = null;
+					v2ActivationError = null;
+					syncActiveTools();
+					showStatus(ctx);
+					return;
+				}
+
 				await initializeV2(ctx, { explicitMode });
 				tellUserConfigProblems(ctx);
-				tellOn(ctx);
 				tellReviewBilled(ctx);
 				return;
 			}
@@ -2293,6 +2637,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				await v2Controller?.onModelSelect(event, ctx);
 				syncRoleThinking(ctx);
 				refreshV2ExplainForModel(ctx);
+				syncActiveTools();
 				showStatus(ctx);
 				return;
 			}
@@ -2318,10 +2663,16 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					v2Role = targetRole;
 					v2FinishAccepted = false;
 					resetV2ObligationLedger();
+					if (!v2Controller) {
+						await initializeV2(ctx, { explicitMode: v2Mode, switchedFromChat: true });
+					}
 					await v2Controller?.onInput({ text }, ctx);
 					if (v2BuildDisabledRules) refreshV2ExplainForModel(ctx);
 					syncRoleThinking(ctx);
 					tellUserConfigProblems(ctx);
+					if (v2Controller && targetRole === "build" && v2Mode === "active" && v2ReviewDepth === 0 && !wasShown(ctx, "build-on")) {
+						showLine(activityLine("checks are on. A finish is held until they pass"), { once: "build-on" });
+					}
 					tellReviewBilled(ctx);
 					syncActiveTools();
 					showStatus(ctx);
@@ -2336,7 +2687,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 		});
 
 		pi.on("before_provider_request", (event, ctx) => {
-			if (engineKind !== "v2" || v2Mode !== "active") return;
+			if (engineKind !== "v2" || v2Mode !== "active" || v2Role === "chat" || !v2Controller) return;
 			const modelLabel = formatModelLabel(ctx.model);
 			const disabledRules = v2Settings?.disabledRules ?? options.disabledRules ?? [];
 			if (!isGuardEnabled("meta-strip-strict-tool-mode", { model: modelLabel, disabledRules })) return;
@@ -2346,7 +2697,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("before_agent_start", async (event, ctx) => {
 			if (engineKind === "v2") {
-				if (!v2Controller) return;
+				if (v2Role === "chat" || !v2Controller) return;
 				tellReviewBilled(ctx);
 				return await v2Controller.onBeforeAgentStart(event, ctx);
 			}
@@ -2376,7 +2727,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("turn_start", async (event, ctx) => {
 			if (engineKind === "v2") {
-				await v2Controller?.onTurnStart(event, ctx);
+				if (v2Role !== "chat") await v2Controller?.onTurnStart(event, ctx);
 				return;
 			}
 			v1Session?.startTurn();
@@ -2384,13 +2735,13 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("message_end", async (event) => {
 			if (engineKind === "v2") {
-				v2Controller?.onMessageEnd(event);
+				if (v2Role !== "chat") v2Controller?.onMessageEnd(event);
 			}
 		});
 
 		pi.on("turn_end", async (event) => {
 			if (engineKind === "v2") {
-				v2Controller?.onTurnEnd();
+				if (v2Role !== "chat") v2Controller?.onTurnEnd();
 				return;
 			}
 			if (!v1Session) return;
@@ -2411,7 +2762,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 				if (v2ReviewDepth > 0 && (!v2Controller || v2Mode !== "active" || !reviewTools.includes(event.toolName))) {
 					return { block: true, reason: "Tool unavailable in isolated review." };
 				}
-				if (!v2Controller) return;
+				if (v2Role === "chat" || !v2Controller) return;
 				if ((ALL_MODULATOR_TOOLS as readonly string[]).includes(event.toolName)) {
 					return;
 				}
@@ -2449,7 +2800,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("tool_result", async (event, ctx) => {
 			if (engineKind === "v2") {
-				if (!v2Controller) return;
+				if (v2Role === "chat" || !v2Controller) return;
 				if ((ALL_MODULATOR_TOOLS as readonly string[]).includes(event.toolName)) {
 					return;
 				}
@@ -2506,13 +2857,10 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 			};
 		});
 
-		// Its own handler, because it must not change the result the model gets.
-		pi.on("tool_result", (event, ctx) => tellChecksOff(event, ctx));
-
 		pi.on("agent_before_settle", async (event, ctx) => {
 			lastCtx = ctx;
 			if (engineKind === "v2") {
-				if (!v2Controller || v2FinishAccepted) return;
+				if (v2Role === "chat" || !v2Controller || v2FinishAccepted) return;
 				return await v2Controller.onAgentBeforeSettle(event, ctx);
 			}
 
@@ -2535,7 +2883,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 
 		pi.on("agent_settled", async (event, ctx) => {
 			lastCtx = ctx;
-			if (engineKind === "v2" && (event as any)?.aborted && v2Controller) {
+			if (engineKind === "v2" && v2Role !== "chat" && (event as any)?.aborted && v2Controller) {
 				await v2Controller.onCancelOrTimeout({ reason: "Agent aborted" });
 			}
 			if (ctx.mode === "print") printBuildSummary(ctx);
@@ -2623,7 +2971,7 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 						if (v2Controller) {
 							await v2Controller.handleCommand(verb, ctx);
 							syncRoleThinking(ctx);
-						} else {
+						} else if (v2Role !== "chat") {
 							await initializeV2(ctx, { explicitMode: verb });
 						}
 						syncActiveTools();
@@ -2838,14 +3186,14 @@ export function createModulatorExtension(options: ModulatorExtensionOptions = {}
 					}
 					if (engineKind === "v2") {
 						v2Role = verb === "ambient" ? "chat" : verb;
-						v2ChatChosen = v2Role === "chat";
 						v2FinishAccepted = false;
+						// Keep pending findings and the commit baseline across a pause in chat.
 						if (v2Controller) {
 							await v2Controller.handleCommand(v2Role, ctx);
 							if (v2BuildDisabledRules) refreshV2ExplainForModel(ctx);
 							syncRoleThinking(ctx);
-						} else {
-							await initializeV2(ctx, { explicitMode: v2Mode });
+						} else if (v2Role !== "chat") {
+							await initializeV2(ctx, { explicitMode: v2Mode, switchedFromChat: true });
 						}
 						tellUserConfigProblems(ctx);
 						tellReviewBilled(ctx);

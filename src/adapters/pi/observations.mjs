@@ -2,10 +2,24 @@
 // All filesystem I/O, Git inspection, and clock reads live strictly in the adapter
 // (never inside the deterministic engine or pure detectors).
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isGuardEnabled } from '../../config/builtin-guards.mjs';
@@ -29,7 +43,7 @@ import {
 import { collectCheckoutInventory, commandAndArgs, isTestFilePath, splitCommands, tokenizeShell } from '../../habit-guards.mjs';
 import {
   extractTestFileTargets, filtersKeepAll, filtersKeepEnd, hasExUnitFailures, listsPassedCases, normalizeToolNames, npmOptionWidth, npmPrefixOption,
-  npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, readTestSummary,
+  npxCommandIndex, parseJvmTestInvocation, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, readTestSummary, reportsNoJvmTests,
   pytestInvocation, pythonToolInvocation, testCaseName, testCheckKey, unwrapCommand, withoutToolExtension,
   exposeCommandSubstitutions, timingCommands,
 } from '../../shell-command.mjs';
@@ -37,6 +51,7 @@ import { checkSourceEnd, sourceLanguage } from '../../source-end.mjs';
 import { applyFlutterResult, flutterCommand, flutterEmptySuite, flutterLauncherMissing, flutterProof } from '../flutter-check.mjs';
 import { observeProjects, projectScope, projectSnapshot } from '../project-coverage.mjs';
 import { describeChecks } from '../check-commands.mjs';
+import { pythonProjectDependencies } from '../python-project.mjs';
 import { gitEnv } from '../env.mjs';
 import { buildHubTopologySummary } from '../hub-topology.mjs';
 import { findNearestExistingAncestor, rankMissingPathCandidates } from '../missing-path-resolver.mjs';
@@ -51,6 +66,8 @@ const MAX_SCHEMA_OUTPUT_EXCERPT_CHARS = 65536;
 const DEFAULT_GIT_TIMEOUT_MS = 5000;
 const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const MAX_OBSERVATION_BYTES = 16 * 1024 * 1024;
+const MAX_STREAMED_OBSERVATION_BYTES = 256 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 const MAX_INPUT_FILES = 4000;
 // Limits that a project does not leave by retrying. Keyed by the end of the digest problem.
 const INPUT_LIMITS = {
@@ -471,28 +488,34 @@ function unquoteGitPath(path) {
   return Buffer.from(bytes, 'latin1').toString('utf8');
 }
 
+function recordDiffBlock(blocks, block, body) {
+  // A rename or copy names its destination explicitly. Otherwise the two
+  // header paths have equal lengths, even when names contain spaces.
+  const destination = /^(?:rename|copy) to (.+)$/m.exec(block)?.[1];
+  const header = block.slice(0, block.indexOf('\n'));
+  const middle = Math.floor(header.length / 2);
+  const left = unquoteGitPath(header.slice(0, middle));
+  const right = unquoteGitPath(header.slice(middle + 1));
+  let path;
+  if (destination) path = unquoteGitPath(destination);
+  else if (left === right) path = right; // --no-prefix
+  else if (left[1] === '/' && right[1] === '/' && left.slice(2) === right.slice(2)) path = right.slice(2);
+  else return null;
+  const [, before, after] = /^index ([0-9a-f]{4,})\.\.([0-9a-f]{4,})/m.exec(block) ?? [];
+  const metadata = destination ? 'rename or copy'
+    : /^(?:new file mode|deleted file mode|new mode) .+$/m.exec(block)?.[0];
+  if (!blocks.has(path)) blocks.set(path, []);
+  const entry = { before, after, body, metadata };
+  blocks.get(path).push(entry);
+  return entry;
+}
+
 function diffBlocksByPath(text) {
   const blocks = new Map();
   const plain = text.replace(/\x1b\[[0-9;]*[mK]/g, '').replace(/\r\n/g, '\n');
   for (const block of plain.split(/^diff --git /m).slice(1)) {
-    // A rename or copy names its destination explicitly. Otherwise the two
-    // header paths have equal lengths, even when names contain spaces.
-    const destination = /^(?:rename|copy) to (.+)$/m.exec(block)?.[1];
-    const header = block.slice(0, block.indexOf('\n'));
-    const middle = Math.floor(header.length / 2);
-    const left = unquoteGitPath(header.slice(0, middle));
-    const right = unquoteGitPath(header.slice(middle + 1));
-    let path;
-    if (destination) path = unquoteGitPath(destination);
-    else if (left === right) path = right; // --no-prefix
-    else if (left[1] === '/' && right[1] === '/' && left.slice(2) === right.slice(2)) path = right.slice(2);
-    else continue;
-    const [, before, after] = /^index ([0-9a-f]{4,})\.\.([0-9a-f]{4,})/m.exec(block) ?? [];
     const body = /^@@ .*@@.*\n(?: .*\n)*[+-]|^Binary files .* differ$|^GIT binary patch\n(?:literal|delta) /m.test(block);
-    const metadata = destination ? 'rename or copy'
-      : /^(?:new file mode|deleted file mode|new mode) .+$/m.exec(block)?.[0];
-    if (!blocks.has(path)) blocks.set(path, []);
-    blocks.get(path).push({ before, after, body, metadata });
+    recordDiffBlock(blocks, block, body);
   }
   return blocks;
 }
@@ -511,8 +534,7 @@ function addedLinesByPath(patch) {
   return added;
 }
 
-function pathsShownInDiff(patch, output) {
-  const current = diffBlocksByPath(patch);
+function pathsShownInDiff(current, output) {
   const shown = diffBlocksByPath(output);
   const sameBlob = (a, b) => a.startsWith(b) || b.startsWith(a); // abbreviations may differ
   return (path) => current.get(path)?.every(file => shown.get(path)?.some(candidate => {
@@ -522,6 +544,315 @@ function pathsShownInDiff(patch, output) {
     return candidate.after && sameBlob(candidate.after, file.after) &&
       (!/^0+$/.test(file.after) || sameBlob(candidate.before, file.before));
   }));
+}
+
+export function formatObservationBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.floor(bytes || 0))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function inspectSampleBuffer(buf, len) {
+  let hasNul = false;
+  let crlfCount = 0;
+  let bareLfCount = 0;
+  const end = Math.min(len, buf.length, 8192);
+  for (let i = 0; i < end; i += 1) {
+    const b = buf[i];
+    if (b === 0x00) hasNul = true;
+    else if (b === 0x0a) {
+      if (i > 0 && buf[i - 1] === 0x0d) crlfCount += 1;
+      else bareLfCount += 1;
+    }
+  }
+  const eolStyle =
+    crlfCount > 0 && bareLfCount === 0
+      ? 'crlf'
+      : bareLfCount > 0 && crlfCount === 0
+        ? 'lf'
+        : crlfCount > 0 && bareLfCount > 0
+          ? 'mixed'
+          : 'none';
+  return { isBinary: hasNul, eolStyle };
+}
+
+// Git headers and hygiene patterns start at the beginning of a line. Retain
+// only a prefix across reads, even for a generated file with no newlines.
+function lineScanner(onLine) {
+  const prefix = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  let used = 0;
+  let bytes = 0;
+  function emit() {
+    onLine(prefix.toString('utf8', 0, used), bytes);
+    used = bytes = 0;
+  }
+  return {
+    push(chunk) {
+      let start = 0;
+      while (start < chunk.length) {
+        const end = chunk.indexOf(0x0a, start);
+        used += chunk.copy(prefix, used, start, end < 0 ? chunk.length : end);
+        if (end < 0) {
+          bytes += chunk.length - start;
+          break;
+        }
+        bytes += end + 1 - start;
+        emit();
+        start = end + 1;
+      }
+    },
+    finish() {
+      if (bytes) emit();
+    },
+  };
+}
+
+function checkAddedLine(result, line) {
+  result.conflict ||= RE_CONFLICT_MARKER.test(line);
+  result.focused ||= RE_FOCUSED_TEST.test(line);
+}
+
+// Retain the same path and blob evidence as a buffered patch. Only added
+// hunk lines can introduce a problem, never context or binary patch data.
+function patchScanner(blocks) {
+  let header = '';
+  let entry;
+  let headerBytes = 0;
+  function finishHeader(body) {
+    if (!header) return;
+    entry = recordDiffBlock(blocks, header, body);
+    if (entry) entry.bytes = headerBytes;
+    header = '';
+  }
+  const lines = lineScanner((line, bytes) => {
+    if (line.startsWith('diff --git ')) {
+      finishHeader(false);
+      entry = null;
+      header = line.slice('diff --git '.length) + '\n';
+      headerBytes = bytes;
+    } else if (header) {
+      headerBytes += bytes;
+      if (line.startsWith('@@ ') || line === 'GIT binary patch' || line.startsWith('Binary files ')) {
+        finishHeader(true);
+      } else {
+        header += line + '\n';
+      }
+    } else if (entry) {
+      entry.bytes += bytes;
+      if (line.startsWith('+')) checkAddedLine(entry, line.slice(1));
+    }
+  });
+  return {
+    push: lines.push,
+    finish() {
+      lines.finish();
+      finishHeader(false);
+    },
+  };
+}
+
+function streamGitDiffToHash(root, hash, timeoutMs, blocks) {
+  const tempDir = mkdtempSync(join(tmpdir(), 'pi-modulator-diff-'));
+  const patchPath = join(tempDir, 'diff.patch');
+  const env = { ...gitEnv(root), GIT_OPTIONAL_LOCKS: '0' };
+  try {
+    const wfd = openSync(patchPath, 'w');
+    let res;
+    try {
+      res = spawnSync(
+        'git',
+        [
+          '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary',
+          '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--',
+        ],
+        {
+          cwd: root,
+          env,
+          timeout: Math.max(timeoutMs, 15_000),
+          stdio: ['ignore', wfd, 'pipe'],
+        },
+      );
+    } finally {
+      closeSync(wfd);
+    }
+    if (res.error) throw res.error;
+    if (res.signal || res.status !== 0) {
+      throw new Error(`git diff failed (${res.signal ?? res.status})`);
+    }
+
+    const rfd = openSync(patchPath, 'r');
+    const scanner = patchScanner(blocks);
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let totalBytes = 0;
+    let newlineCount = 0;
+    try {
+      while (true) {
+        const n = readSync(rfd, buf, 0, STREAM_CHUNK_BYTES, null);
+        if (n <= 0) break;
+        const slice = buf.subarray(0, n);
+        decoder.decode(slice, { stream: true });
+        scanner.push(slice);
+        hash.update(slice);
+        totalBytes += n;
+        for (let i = 0; i < n; i += 1) {
+          if (slice[i] === 0x0a) newlineCount += 1;
+        }
+      }
+      decoder.decode();
+      scanner.finish();
+    } finally {
+      closeSync(rfd);
+    }
+    return { diffBytes: totalBytes, diffLines: totalBytes > 0 ? newlineCount : 0 };
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function streamFileToHash(filePath, size, { mainHash = null, relPath = '', mode = 0 } = {}) {
+  const fileHash = createHash('sha256');
+  if (mainHash) {
+    mainHash.update(JSON.stringify([relPath, mode, size]));
+  }
+  const hygiene = {};
+  const scanner = mainHash ? lineScanner(line => checkAddedLine(hygiene, line)) : null;
+  const fd = openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  let totalRead = 0;
+  let newlineCount = 0;
+  let sampleInfo = { isBinary: false, eolStyle: 'none' };
+  let sampled = false;
+  try {
+    while (true) {
+      const n = readSync(fd, buf, 0, STREAM_CHUNK_BYTES, null);
+      if (n <= 0) break;
+      const slice = buf.subarray(0, n);
+      if (!sampled) {
+        sampleInfo = inspectSampleBuffer(slice, n);
+        sampled = true;
+      }
+      fileHash.update(slice);
+      if (mainHash) {
+        mainHash.update(slice);
+        scanner.push(slice);
+        for (let i = 0; i < n; i += 1) {
+          if (slice[i] === 0x0a) newlineCount += 1;
+        }
+      }
+      totalRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  if (totalRead !== size) throw new Error('File size changed during observation');
+  scanner?.finish();
+  const lineCount = totalRead === 0 ? 0 : newlineCount + 1;
+  return {
+    sha256Hex: fileHash.digest('hex'),
+    lineCount,
+    ...sampleInfo,
+    hygiene,
+  };
+}
+
+function parseNumstatZero(raw) {
+  const entries = [];
+  const fields = String(raw || '').split('\0');
+  let i = 0;
+  while (i < fields.length) {
+    const rec = fields[i];
+    if (!rec) {
+      i += 1;
+      continue;
+    }
+    const parts = rec.split('\t');
+    if (parts.length < 3) {
+      i += 1;
+      continue;
+    }
+    const [addedStr, deletedStr, ...pathParts] = parts;
+    const inlinePath = pathParts.join('\t');
+    let filePath = inlinePath;
+    if (!inlinePath && i + 2 < fields.length) {
+      filePath = fields[i + 2];
+      i += 3;
+    } else {
+      i += 1;
+    }
+    if (!filePath) continue;
+    const isBinary = addedStr === '-' || deletedStr === '-';
+    entries.push({
+      path: filePath,
+      isBinary,
+      added: isBinary ? 0 : Number.parseInt(addedStr, 10) || 0,
+      deleted: isBinary ? 0 : Number.parseInt(deletedStr, 10) || 0,
+    });
+  }
+  return entries;
+}
+
+function diagnoseOversizedChanges(root, { changedFiles, untrackedFiles, fileMeta, streamedBlocks, diffBytes, totalFileBytes, timeoutMs }) {
+  const findings = new Map();
+  if (diffBytes > DEFAULT_GIT_MAX_BUFFER) {
+    let stats = new Map();
+    try {
+      const raw = runGit(root, ['diff', '--numstat', '-z', 'HEAD', '--'], timeoutMs);
+      stats = new Map(parseNumstatZero(raw).map(item => [item.path, item]));
+    } catch { /* Patch sizes still identify the largest contributors. */ }
+
+    // Binary patches and long generated lines can dominate the byte budget
+    // while contributing few or no lines to numstat.
+    const sizes = [...(streamedBlocks ?? [])].map(([path, blocks]) =>
+      [path, blocks.reduce((sum, block) => sum + block.bytes, 0)]);
+    if (!sizes.length && changedFiles.length) sizes.push([changedFiles[0], null]);
+    for (const [path, bytes] of sizes.sort((a, b) => b[1] - a[1]).slice(0, 5)) {
+      const meta = fileMeta.get(path);
+      const item = stats.get(path);
+      const isBinary = Boolean(item?.isBinary || meta?.isBinary);
+      const finding = {
+        path, bytes, isBinary, totalBytes: diffBytes, limitBytes: DEFAULT_GIT_MAX_BUFFER,
+        scope: 'patch', kind: isBinary ? 'tracked_binary_artifact' : 'large_tracked_diff',
+      };
+      findings.set(path, finding);
+      if (!item || isBinary || item.added + item.deleted < 2000) continue;
+      const rawLines = item.added + item.deleted;
+      try {
+        const eolRaw = runGit(root, [
+          '--literal-pathspecs', 'diff', '--ignore-space-at-eol', '--numstat', '-z', 'HEAD', '--', path,
+        ], timeoutMs);
+        const eol = parseNumstatZero(eolRaw)[0];
+        const eolLines = eol ? eol.added + eol.deleted : 0;
+        if (eolLines * 5 < rawLines && rawLines - eolLines >= 1000) {
+          finding.kind = 'line_ending_churn';
+          finding.rawChangedLines = rawLines;
+          finding.contentChangedLines = eolLines;
+          finding.eolTransition = meta?.eolStyle === 'lf' ? 'CRLF -> LF'
+            : meta?.eolStyle === 'crlf' ? 'LF -> CRLF' : 'CRLF/LF';
+        }
+      } catch { /* Keep the measured patch size. */ }
+    }
+  }
+
+  const untracked = new Set(untrackedFiles);
+  const aggregate = totalFileBytes > MAX_OBSERVATION_BYTES;
+  for (const [path, meta] of fileMeta) {
+    if (findings.has(path)) continue;
+    const isNew = untracked.has(path);
+    if (!aggregate && !(isNew && meta.size >= DEFAULT_GIT_MAX_BUFFER)) continue;
+    findings.set(path, {
+      path, bytes: meta.size, isBinary: meta.isBinary,
+      kind: isNew ? (meta.isBinary ? 'untracked_binary_artifact' : 'untracked_large_file')
+        : (meta.isBinary ? 'tracked_binary_artifact' : 'large_tracked_diff'),
+      scope: aggregate ? 'files' : 'untracked',
+      totalBytes: aggregate ? totalFileBytes : meta.size,
+      limitBytes: aggregate ? MAX_OBSERVATION_BYTES : DEFAULT_GIT_MAX_BUFFER,
+    });
+  }
+  // Name the largest contributors without blaming incidental small edits.
+  const ranked = [...findings.values()].sort((a, b) => b.bytes - a.bytes);
+  return ranked.filter((item, index) => index === 0 || item.bytes >= 1024 * 1024 ||
+    item.kind === 'line_ending_churn').slice(0, 5);
 }
 
 /**
@@ -612,17 +943,45 @@ export function captureGitObservation(cwd, options = {}) {
 
   // Never issue a revision digest for a partial diff. Include raw bytes,
   // paths and modes so binary and untracked changes invalidate old evidence.
+  // When tracked diffs exceed the 4 MiB in-memory buffer or file sizes exceed
+  // 16 MiB (up to 256 MiB), stream bytes directly into SHA-256 while diagnosing
+  // unintended CRLF/LF churn or oversized build artifacts.
   const problems = [];
+  const fileMeta = new Map();
+  let streamedBlocks;
+  let diffBytes = 0;
+  let totalFileBytes = 0;
+  let incompleteDetail = null;
   try {
     if (!git.head_sha && changedFiles.length) throw new Error('Unborn HEAD');
-    const patch = git.head_sha ? runGit(root, [
-      '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary',
-      '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--',
-    ], timeoutMs) : '';
-    if (patch.includes('\uFFFD')) throw new Error('Non-UTF8 diff');
-    const hash = createHash('sha256').update(git.head_sha ?? '').update('\0').update(patch);
-    let lines = patch ? patch.split('\n').length - 1 : 0;
-    let remaining = MAX_OBSERVATION_BYTES;
+    const hash = createHash('sha256').update(git.head_sha ?? '').update('\0');
+    let patch = '';
+    let lines = 0;
+    if (git.head_sha) {
+      try {
+        patch = runGit(root, [
+          '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary',
+          '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--',
+        ], timeoutMs);
+        if (patch.includes('\uFFFD')) throw new Error('Non-UTF8 diff');
+        diffBytes = Buffer.byteLength(patch, 'utf8');
+        hash.update(patch);
+        lines = patch ? patch.split('\n').length - 1 : 0;
+      } catch (diffErr) {
+        if (
+          diffErr?.code !== 'ENOBUFS' &&
+          diffErr?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+        ) {
+          throw diffErr;
+        }
+        streamedBlocks = new Map();
+        const streamed = streamGitDiffToHash(root, hash, timeoutMs, streamedBlocks);
+        diffBytes = streamed.diffBytes;
+        lines = streamed.diffLines;
+      }
+    }
+
+    let remainingInMemory = MAX_OBSERVATION_BYTES;
     const untracked = new Set(untrackedFiles);
     const contents = new Map();
     let added;
@@ -638,24 +997,75 @@ export function captureGitObservation(cwd, options = {}) {
         if (untracked.has(path)) hash.update(JSON.stringify([path, 'link', readlinkSync(file)]));
         continue;
       }
-      if (!stat?.isFile() || isPathOutsideCheckout(file, root) || stat.size > remaining) {
+      if (!stat?.isFile() || isPathOutsideCheckout(file, root)) {
+        incompleteDetail = `${path} is not a regular checkout file`;
         throw new Error('Incomplete file observation');
       }
-      remaining -= stat.size;
-      const data = readFileSync(file);
-      const body = data.toString('utf8');
-      contents.set(path, `${stat.mode}:${createHash('sha256').update(data).digest('hex')}`);
-      if (untracked.has(path)) {
-        hash.update(JSON.stringify([path, stat.mode, data.length])).update(data);
-        lines += body ? body.split(/\r?\n/).length : 0;
+      totalFileBytes += stat.size;
+      if (totalFileBytes > MAX_STREAMED_OBSERVATION_BYTES) {
+        const sample = Buffer.allocUnsafe(Math.min(8192, Math.max(1, stat.size)));
+        let sampleMeta = { isBinary: false, eolStyle: 'none' };
+        try {
+          const sfd = openSync(file, 'r');
+          try {
+            const sn = readSync(sfd, sample, 0, sample.length, 0);
+            sampleMeta = inspectSampleBuffer(sample, sn);
+          } finally {
+            closeSync(sfd);
+          }
+        } catch {
+          // ignore sample error
+        }
+        fileMeta.set(path, { size: stat.size, ...sampleMeta });
+        incompleteDetail = `Changed files total at least ${formatObservationBytes(totalFileBytes)} including ${JSON.stringify(path)} (${formatObservationBytes(stat.size)}). The total exceeds the ${formatObservationBytes(MAX_STREAMED_OBSERVATION_BYTES)} observation ceiling`;
+        throw new Error('Oversized file observation ceiling');
       }
-      const adds = (re) => re.test(body) &&
-        (untracked.has(path) || re.test((added ??= addedLinesByPath(patch)).get(path) ?? ''));
-      if (adds(RE_CONFLICT_MARKER)) {
+
+      let untrackedHygiene;
+      let body;
+      if (stat.size <= remainingInMemory) {
+        remainingInMemory -= stat.size;
+        const data = readFileSync(file);
+        const sampleMeta = inspectSampleBuffer(data, data.length);
+        fileMeta.set(path, { size: stat.size, ...sampleMeta });
+        body = data.toString('utf8');
+        contents.set(path, `${stat.mode}:${createHash('sha256').update(data).digest('hex')}`);
+        if (untracked.has(path)) {
+          hash.update(JSON.stringify([path, stat.mode, data.length])).update(data);
+          lines += body ? body.split(/\r?\n/).length : 0;
+          untrackedHygiene = {};
+          checkAddedLine(untrackedHygiene, body);
+        }
+      } else {
+        remainingInMemory = 0;
+        const streamedFile = streamFileToHash(file, stat.size, {
+          mainHash: untracked.has(path) ? hash : null,
+          relPath: path,
+          mode: stat.mode,
+        });
+        fileMeta.set(path, {
+          size: stat.size,
+          isBinary: streamedFile.isBinary,
+          eolStyle: streamedFile.eolStyle,
+        });
+        contents.set(path, `${stat.mode}:${streamedFile.sha256Hex}`);
+        if (untracked.has(path)) {
+          lines += streamedFile.lineCount;
+          untrackedHygiene = streamedFile.hygiene;
+        }
+      }
+
+      const adds = (key, re) => {
+        if (untrackedHygiene) return untrackedHygiene[key];
+        if (streamedBlocks) return streamedBlocks.get(path)?.some(block => block[key]);
+        if (body !== undefined && !re.test(body)) return false;
+        return re.test((added ??= addedLinesByPath(patch)).get(path) ?? '');
+      };
+      if (adds('conflict', RE_CONFLICT_MARKER)) {
         problems.push(('Merge conflict marker found in ' + path).slice(0, 1000));
       }
       if (stat.ctimeMs < sessionStartMs) continue;
-      if (RE_JS_FILE.test(path) && isTestFilePath(path) && adds(RE_FOCUSED_TEST)) {
+      if (RE_JS_FILE.test(path) && isTestFilePath(path) && adds('focused', RE_FOCUSED_TEST)) {
         problems.push(('Focused test that keeps the other tests from running in ' + path).slice(0, 1000));
       }
       if (untracked.has(path) && RE_LEFTOVER_COPY.test(path) && existsSync(file.replace(RE_LEFTOVER_COPY, ''))) {
@@ -678,7 +1088,7 @@ export function captureGitObservation(cwd, options = {}) {
     if (diffReads && diffOutput !== null) {
       // Git never prints untracked files, so reading the diff covers the new files
       // present at that moment. Repeating a diff the host cut short shows no more of it.
-      const shown = pathsShownInDiff(patch, diffOutput);
+      const shown = pathsShownInDiff(streamedBlocks ?? diffBlocksByPath(patch), diffOutput);
       for (const [path, content] of contents) {
         if (diffTruncated || untracked.has(path) || shown(path)) diffReads.set(path, content);
       }
@@ -687,9 +1097,44 @@ export function captureGitObservation(cwd, options = {}) {
       git.diff_read_sha256 = git.diff_sha256;
     }
     git.problems = problems;
-    return { git, missing: null };
+
+    const hasLargeUntracked = untrackedFiles.some((p) => (fileMeta.get(p)?.size ?? 0) >= DEFAULT_GIT_MAX_BUFFER);
+    const oversizedChanges =
+      diffBytes > DEFAULT_GIT_MAX_BUFFER || totalFileBytes > MAX_OBSERVATION_BYTES || hasLargeUntracked
+        ? diagnoseOversizedChanges(root, {
+            changedFiles,
+            untrackedFiles,
+            fileMeta,
+            streamedBlocks,
+            diffBytes,
+            totalFileBytes,
+            timeoutMs,
+          })
+        : [];
+    return {
+      git,
+      missing: null,
+      ...(oversizedChanges.length > 0 ? { oversizedChanges } : {}),
+    };
   } catch {
-    return { git, missing: 'git_diff_incomplete' };
+    const oversizedChanges =
+      diffBytes > DEFAULT_GIT_MAX_BUFFER || totalFileBytes > MAX_OBSERVATION_BYTES || fileMeta.size > 0
+        ? diagnoseOversizedChanges(root, {
+            changedFiles,
+            untrackedFiles,
+            fileMeta,
+            streamedBlocks,
+            diffBytes,
+            totalFileBytes,
+            timeoutMs,
+          })
+        : [];
+    return {
+      git,
+      missing: 'git_diff_incomplete',
+      ...(oversizedChanges.length > 0 ? { oversizedChanges } : {}),
+      ...(incompleteDetail ? { incompleteDetail } : {}),
+    };
   }
 }
 
@@ -1114,9 +1559,16 @@ function isInsideDirRel(fileRel, dirRel) {
  * unless `force` is true (e.g., a baseline TS digest was already recorded in this session).
  */
 export function computeTsInputDigest(cwd, options = {}) {
-  const listed = typeof cwd === 'string' && cwd && existsSync(cwd)
+  const listedRaw = typeof cwd === 'string' && cwd && existsSync(cwd)
     ? listWorkspaceFilesBounded(cwd, options.timeoutMs)
     : undefined;
+  const listed =
+    listedRaw && options.command
+      ? withoutPreCheckRemovedFiles(listedRaw, options.command, cwd, (segment, folder) => {
+          const single = analyzeVerificationCommand(segment.raw, { cwd: join(listedRaw.root, folder) });
+          return Boolean(single?.isTypecheck || single?.provenTypecheckSegments?.length);
+        })
+      : listedRaw;
   return digestTsInputs(listed, options.force);
 }
 
@@ -1242,9 +1694,17 @@ function programExists(program, folders = (process.env.PATH ?? '').split(delimit
 }
 
 export function computeElixirInputDigest(cwd, options = {}) {
-  const listed = typeof cwd === 'string' && cwd && existsSync(cwd)
+  const listedRaw = typeof cwd === 'string' && cwd && existsSync(cwd)
     ? listWorkspaceFilesBounded(cwd, options.timeoutMs, { ignoreDirs: new Set(['deps']) })
     : undefined;
+  const listed =
+    listedRaw && options.command
+      ? withoutPreCheckRemovedFiles(listedRaw, options.command, cwd, (segment, folder) => {
+          const root = canonicalPath(checkoutRoot(cwd));
+          const segCwd = join(root, folder);
+          return Boolean(mixCheckCommand(segment.raw, segCwd) || bootstrapElixirTestFolder(segment.raw, segCwd, root));
+        })
+      : listedRaw;
   return digestElixirInputs(listed, options);
 }
 
@@ -1323,19 +1783,159 @@ function digestInputs(listed, prefix, isInput, tool, baseline, { headPackageLock
 
 // ---------------- File Checks (`files_edited` with `command_passed_for_head`) ----------------
 
+const SAFE_RM_FLAG_RE = /^(?:-[fFrR]+|--force|--recursive)$/;
+
+function parseSafeCheckoutRmTargets(segment, root, folder) {
+  if (!segment || segment.masked || segment.expands || segment.dynamicPath) return null;
+  if (segment.filters && segment.filters.length > 0) return null;
+  const { tokens } = segment;
+  const start = tokens.findIndex((token) => !RE_ENV_ASSIGN.test(token));
+  if (start < 0) return null;
+  const words = tokens.slice(start);
+  if (posix.basename(words[0]) !== 'rm') return null;
+  const files = [];
+  const dirs = [];
+  let recursive = false;
+  let endOfFlags = false;
+  for (let i = 1; i < words.length; i += 1) {
+    const arg = words[i];
+    if (!endOfFlags && arg === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && arg.startsWith('-') && arg.length > 1) {
+      if (!SAFE_RM_FLAG_RE.test(arg)) return null;
+      if (/[rR]/.test(arg) || arg === '--recursive') recursive = true;
+      continue;
+    }
+    const resolved = resolveInsideCheckout(root, resolve(root, folder, arg), { literal: true });
+    if (!resolved.ok || !resolved.relPath || resolved.relPath === '.') return null;
+    const norm = resolved.relPath.replace(/\\/g, '/');
+    files.push(norm);
+    if (recursive) dirs.push(norm);
+  }
+  return files.length > 0 ? { files, dirs } : null;
+}
+
+function isPostCheckFileMutator(segment) {
+  if (!segment?.tokens?.length) return false;
+  const start = segment.tokens.findIndex((token) => !RE_ENV_ASSIGN.test(token));
+  if (start < 0) return false;
+  const prog = posix.basename(segment.tokens[start]);
+  if (['rm', 'mv', 'cp', 'touch', 'truncate', 'unlink'].includes(prog)) return true;
+  if (prog === 'git') {
+    const sub = segment.tokens[start + 1] ?? '';
+    return ['clean', 'checkout', 'restore', 'reset', 'rm', 'mv', 'stash', 'apply'].includes(sub);
+  }
+  return false;
+}
+
+/**
+ * Collect literal checkout-confined `rm` targets that run strictly before the first accepted check
+ * segment in an `&&` chain, provided no file-removing/restoring segment runs after the check begins.
+ */
+function extractPreCheckRemovedPaths(command, cwd, isAcceptedSegment) {
+  if (!cwd || typeof command !== 'string' || !/\brm\b/.test(command)) return null;
+  const segments = parseShellCommand(command, cwd)?.segments;
+  if (!segments?.length) return null;
+  const root = canonicalPath(checkoutRoot(cwd));
+  let folder = resolveInsideCheckout(root, canonicalPath(cwd), { literal: true }).relPath;
+  if (folder === null) return null;
+
+  const removedFiles = new Set();
+  const removedDirs = new Set();
+  let sawCheck = false;
+
+  for (const segment of segments) {
+    const { tokens, expands, dynamicPath } = segment;
+    if (!tokens?.length || tokens[0] === 'set') continue;
+    if (['cd', 'pushd', 'popd'].includes(tokens[0])) {
+      const target =
+        folder !== null &&
+        tokens[0] === 'cd' &&
+        tokens.length === 2 &&
+        !expands &&
+        !dynamicPath &&
+        resolveInsideCheckout(root, resolve(root, folder, tokens[1]));
+      folder = target?.ok && existsSync(target.absPath) ? target.relPath : null;
+      if (folder === null) return null;
+      continue;
+    }
+
+    if (isAcceptedSegment(segment, folder)) {
+      sawCheck = true;
+      continue;
+    }
+
+    if (sawCheck) {
+      if (isPostCheckFileMutator(segment)) return null;
+      continue;
+    }
+
+    const rmTargets = parseSafeCheckoutRmTargets(segment, root, folder);
+    if (rmTargets) {
+      for (const f of rmTargets.files) removedFiles.add(f);
+      for (const d of rmTargets.dirs) removedDirs.add(d);
+    }
+  }
+
+  if (!sawCheck || (removedFiles.size === 0 && removedDirs.size === 0)) return null;
+  return { files: removedFiles, dirs: removedDirs };
+}
+
+function withoutPreCheckRemovedFiles(listed, command, cwd, isAcceptedSegment) {
+  if (!listed || !Array.isArray(listed.files)) return listed;
+  const removed = extractPreCheckRemovedPaths(command, cwd, isAcceptedSegment);
+  if (!removed) return listed;
+  const isRemoved = (rawRel) => {
+    const rel = String(rawRel ?? '').replace(/\\/g, '/');
+    if (removed.files.has(rel)) return true;
+    for (const dir of removed.dirs) {
+      if (rel === dir || rel.startsWith(`${dir}/`)) return true;
+    }
+    return false;
+  };
+  return {
+    ...listed,
+    files: listed.files.filter((rel) => !isRemoved(rel)),
+  };
+}
+
 /**
  * Digest the files of each file check that has a command in `command`, before that command runs.
  * Returns a map from the check's prefix to its digest, or null when no check accepts the command.
  */
 export function digestBeforeFileCheck(cwd, checks, command, options) {
-  const started = checks.filter(check => findFileCheck(check, command, cwd).found.length > 0);
+  const started = checks
+    .map((check) => ({ check, found: findFileCheck(check, command, cwd).found }))
+    .filter(({ found }) => found.length > 0);
   if (!started.length) return null;
   const listed = listWorkspaceFilesBounded(cwd);
-  return new Map(started.map(({ prefix, isInput, tool, projects }) =>
-    [prefix, digestInputs(listed, prefix, isInput, tool, projects?.baseline, options).digest]));
+  return new Map(
+    started.map(({ check, found }) => {
+      const { prefix, isInput, tool, projects } = check;
+      const foundRaws = new Set(found.map((seg) => seg.raw));
+      const effectiveListed = withoutPreCheckRemovedFiles(listed, command, cwd, (seg) => foundRaws.has(seg.raw));
+      return [prefix, digestInputs(effectiveListed, prefix, isInput, tool, projects?.baseline, options).digest];
+    }),
+  );
 }
 
 const RE_PYTEST_PASSED = /^(?:=+ )?(?:\d+ [a-z]+, )*[1-9]\d* passed\b.* in \d+(?:\.\d+)?s\b/m;
+
+function isPytestQuietDotsPass(cleanText, succeededUnmasked) {
+  if (!succeededUnmasked || typeof cleanText !== 'string' || !cleanText.trim()) return false;
+  const lines = cleanText.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  let sawPassedDot = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^([.sxpX]+)(?:\s+\[\s*(\d+)%\])?$/.exec(lines[i]);
+    if (!m) return false;
+    if (m[1].includes('.')) sawPassedDot = true;
+    if (i === lines.length - 1 && m[2] !== '100') return false;
+  }
+  return sawPassedDot;
+}
 
 // Inspect tool arguments after the launcher. In particular, Python's -m
 // starts a module, while pytest's -m selects tests. Only cluster switches
@@ -1429,12 +2029,37 @@ function findFileCheck({ accepts, directory, projectFiles, projects, projectOwne
       // The command itself can write the file, as Cargo does with `Cargo.lock`.
       (!finished || !projectFiles || projectFiles.some(name => existsSync(join(root, folder, name))));
   });
-  return { found, onlyChecks: commands.filter(({ tokens }) => tokens[0] !== 'cd').length === found.length };
+  const steps = commands.filter(({ tokens }) => tokens[0] !== 'cd');
+  const onlyChecks = steps.length === found.length;
+  // A successful literal rm contributes no output to a selected pytest run.
+  const withCleanup = !onlyChecks && found.length > 0 && steps.every(seg =>
+    found.includes(seg) || (seg.folder != null && parseSafeCheckoutRmTargets(seg, root, seg.folder) !== null));
+  return { found, onlyChecks, withCleanup };
 }
 
 // Output of a command that could not start its tool.
 const RE_TOOL_MISSING = /^(?:\S*python[\d.]*(?:\.exe)?: No module named \S+|error: no such command: .+|error: Failed to spawn: .+|Command not found: .+)$/m;
 const RE_NO_TESTS = /^(?:=+ )?no tests ran in /m; // pytest, with exit code 5
+
+function isMissingThirdPartyPytestCollection(outputText, exitCode, cwd, folder = '.') {
+  if (exitCode !== 2 || !cwd || typeof outputText !== 'string') return false;
+  if (/^FAILED\s|\b[1-9]\d*\s+failed\b/m.test(outputText)) return false;
+
+  // Each reported collection error needs to be accounted for. Only a missing
+  // top-level import named in the project's dependencies is evidence of an
+  // unavailable third-party package.
+  const totalErrors = /\b([1-9]\d*) errors? (?:during collection|in \d+(?:\.\d+)?s)\b/.exec(outputText);
+  const missing = [...outputText.matchAll(/^[ \t]*(?:E[ \t]+)?ModuleNotFoundError: No module named ['"]([A-Za-z_]\w*)['"][ \t]*\r?$/gm)];
+  if (!totalErrors || missing.length !== Number(totalErrors[1])) return false;
+
+  const root = canonicalPath(checkoutRoot(cwd));
+  const manifest = readSmallFileInsideCheckout(root, join(root, folder, 'pyproject.toml'));
+  if (!manifest) return false;
+  const dependencies = pythonProjectDependencies(manifest.text);
+  const localDirs = [root, join(root, 'src'), join(root, folder), join(root, folder, 'src')];
+  return missing.every(([, name]) => dependencies.has(name.toLowerCase()) &&
+    localDirs.every(base => !existsSync(join(base, name)) && !existsSync(join(base, `${name}.py`))));
+}
 
 const RUNS_ANOTHER = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'uv', 'poetry', 'pdm', 'pipenv', 'python', 'python3', 'make', 'run', 'exec']);
 const RE_BUILD_OR_LINT = /^(?:(?:build|lint|typecheck|type-check|format)(?:$|[:_-])|(?:tsc|vue-tsc|eslint|biome|prettier|mypy|pyright|ruff|flake8|pylint|black)$)/;
@@ -1468,7 +2093,7 @@ function testScope(tokens) {
 
 /** What a finished command shows about a file check: `passed`, `failed` or `cannotRun`, and which tests ran. */
 function fileCheckOutcome(check, { command, cwd, isError, exitCode, outputText, testRuns }) {
-  const { found, onlyChecks } = findFileCheck(check, command, cwd, { finished: true });
+  const { found, onlyChecks, withCleanup } = findFileCheck(check, command, cwd, { finished: true });
   if (!found.length || (!Number.isSafeInteger(exitCode) && !isError)) return {};
   const succeeded = !isError && exitCode === 0;
   const analysis = analyzeVerificationCommand(command, { cwd });
@@ -1476,19 +2101,28 @@ function fileCheckOutcome(check, { command, cwd, isError, exitCode, outputText, 
   const run = testRuns.findLast(item => item.command === command.trim());
   const suite = run?.passed && found.some(({ masked }) => masked) && analysis?.summaryCheck;
   // A chain shares its output. Only an isolated check can claim pytest's pass count.
-  const testsPassed = check.tool === 'pytest' && onlyChecks && found.length === 1 &&
-    RE_PYTEST_PASSED.test(outputText?.replace(/\x1b\[[0-9;]*m/g, ''));
+  const cleanOutput = outputText?.replace(/\x1b\[[0-9;]*m/g, '') ?? '';
+  const testsPassed = check.tool === 'pytest' && (onlyChecks || (withCleanup && succeeded)) && found.length === 1 &&
+    (RE_PYTEST_PASSED.test(cleanOutput) ||
+      isPytestQuietDotsPass(cleanOutput, Boolean(succeeded && !found[0]?.masked)));
   const passing = found.filter(({ raw, masked, selection }) =>
     (!selection || testsPassed) && ((succeeded && !masked) || (suite && raw === suite.raw)));
   if (check.tool === 'flutter' && passing.length && !flutterProof(passing[0].tokens, outputText)) return {};
   if (passing.length) return { passing };
-  if (!onlyChecks) return {};
+  // A nonzero chain status alone cannot say that cleanup reached the checker.
+  if (!onlyChecks) {
+    if (!withCleanup || !cleanOutput.trim()) return {};
+    if (/^rm:\s/m.test(cleanOutput) && !run?.failed_cases?.length &&
+        readTestSummary(cleanOutput.split(/\r?\n/)) !== false) return {};
+  }
   const [{ raw, tokens, masked, timeLimited }] = found;
   if (found.some(({ selection }) => selection)) {
-    // A missing launcher or empty selection cannot excuse the project's check.
     if (RE_TOOL_MISSING.test(outputText)) return {};
-    // Quiet pytest can omit totals. Exit 1 means failed tests, unlike a usage error or empty selection.
-    if ((masked || exitCode !== 1) && !/^FAILED\s|\b[1-9]\d* (?:failed|errors?)\b/m.test(outputText)) return {};
+    if (check.tool === 'pytest' && !masked && found.length === 1 &&
+        isMissingThirdPartyPytestCollection(cleanOutput, exitCode, cwd, found[0].folder)) return {};
+    // Quiet pytest can omit totals even when tests fail or an import breaks.
+    if ((masked || exitCode !== 1) &&
+        !/^FAILED\s|\b[1-9]\d* (?:failed|errors?)\b|^[ \t]*(?:E[ \t]+)?ModuleNotFoundError:/m.test(cleanOutput)) return {};
   }
   const program = tokens.find(token => !RE_ENV_ASSIGN.test(token));
   if (check.tool === 'flutter' && tokens.includes('test') && flutterEmptySuite(outputText)) return {};
@@ -1621,6 +2255,21 @@ function bootstrapElixirTestFolder(command, baseDir, root) {
   return !existsSync(join(root, 'mix.exs')) ? '.' : null;
 }
 
+function stripLeadingSafeRmFromMixChain(command, baseDir, root) {
+  if (!baseDir || !root || !/\brm\b/.test(command)) return command;
+  const parts = String(command ?? '').split(/\s*&&\s*/);
+  if (parts.length < 2) return command;
+  const relFolder = resolveInsideCheckout(root, canonicalPath(baseDir), { literal: true }).relPath;
+  if (relFolder === null) return command;
+  let idx = 0;
+  while (idx < parts.length - 1) {
+    const seg = parseShellCommand(parts[idx], baseDir)?.segments;
+    if (!seg || seg.length !== 1 || !parseSafeCheckoutRmTargets(seg[0], root, relFolder)) break;
+    idx += 1;
+  }
+  return idx > 0 ? parts.slice(idx).join(' && ') : command;
+}
+
 // A literal change to a Mix project inside this checkout followed by a
 // recognized check. Keep wrappers, pipes and status handling in mixCheckCommand.
 function mixFolder(command, cwd) {
@@ -1628,19 +2277,21 @@ function mixFolder(command, cwd) {
     .trim()
     .replace(/^(?:export\s+)?PATH=[^\s;|`]+\s*;\s*/, '');
   const root = cwd ? checkoutRoot(cwd) : null;
-  if (mixCheckCommand(cleaned, cwd)) return cwd ? resolveInsideCheckout(root, cwd).relPath : '.';
+  const cleanedNoRm = cwd && root ? stripLeadingSafeRmFromMixChain(cleaned, cwd, canonicalPath(root)) : cleaned;
+  if (mixCheckCommand(cleanedNoRm, cwd)) return cwd ? resolveInsideCheckout(root, cwd).relPath : '.';
   if (cwd && root) {
-    const boot = bootstrapElixirTestFolder(cleaned, cwd, root);
+    const boot = bootstrapElixirTestFolder(cleanedNoRm, cwd, root);
     if (boot) return boot;
   }
   const cd = cwd && /^cd ([\w.\/-]+) && (.+)$/.exec(cleaned);
   if (!cd) return null;
   const target = resolveInsideCheckout(root, resolve(cwd, cd[1]));
   if (!target.ok) return null;
-  if (mixCheckCommand(cd[2], target.absPath) && (target.relPath === '.' || existsSync(join(target.absPath, 'mix.exs')))) {
+  const afterCd = stripLeadingSafeRmFromMixChain(cd[2], target.absPath, canonicalPath(root));
+  if (mixCheckCommand(afterCd, target.absPath) && (target.relPath === '.' || existsSync(join(target.absPath, 'mix.exs')))) {
     return target.relPath;
   }
-  const bootAfterCd = bootstrapElixirTestFolder(cd[2], target.absPath, root);
+  const bootAfterCd = bootstrapElixirTestFolder(afterCd, target.absPath, root);
   return bootAfterCd;
 }
 
@@ -2254,7 +2905,7 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
     return { kind: 'other', raw: rawText };
   }
 
-  if (headBase === 'go' && rest[1] === 'test') return { kind: 'test_run', raw: rawText };
+  if (headBase === 'go' && rest[1] === 'test') return { kind: 'test_run', raw: rawText, isGo: true };
   if (headBase === 'cargo' && rest[1] === 'test') return { kind: 'test_run', raw: rawText };
   if (headBase === 'mix' && (rest[1] === 'compile' || rest[1] === 'test')) {
     const skip = rest[1] === 'test' ? RE_MIX_NO_RESULT : RE_ELIXIR_NON_CHECK_CMD;
@@ -2262,6 +2913,10 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
     // An umbrella project keeps testing after one app fails, and each app prints its own totals.
     const umbrella = Boolean(segCwd && existsSync(join(segCwd, 'apps')));
     return { kind: 'test_run', raw: rawText, summaryIsFinal: !umbrella, isMix: true, isMixCompile: rest[1] === 'compile' };
+  }
+  const jvmTest = parseJvmTestInvocation(rest);
+  if (jvmTest) {
+    return { kind: 'test_run', raw: rawText, isJvm: true, jvmRunner: jvmTest.runner };
   }
   const pytest = pytestInvocation(rest);
   // A project manager can run an unrelated executable named unittest.
@@ -2810,6 +3465,10 @@ export function extractTestRunObservation({
   const mix = knownMixFailure || (conclusive && !analysis?.isTypecheck &&
     analysis?.testRunSegments.length > 0 && analysis.testRunSegments.every(run => run.isMix));
   const lines = mix ? [] : text.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/);
+  // Go prints its final FAIL after package results. A bare FAIL before a
+  // final ok can be test stdout. Keep package failures and --- FAIL: lines.
+  const endsWithGoPass = succeeded && analysis?.summaryCheck?.isGo &&
+    /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))$/.test(lines.findLast(line => line.trim())?.trim());
   const failedCases = [];
   const passedCases = [];
   let openFailures = []; // indentation of failures whose enclosing group is not printed yet
@@ -2817,6 +3476,7 @@ export function extractTestRunObservation({
   for (const [index, line] of lines.entries()) {
     const trimmedLine = line.trim();
     if (!trimmedLine || trimmedLine.length > 512 || RE_NODE_TODO_FAILURE.test(trimmedLine)) continue;
+    if (endsWithGoPass && trimmedLine === 'FAIL') continue;
     const lintTotals = RE_LINT_TOTALS.exec(trimmedLine);
     if (trimmedLine.startsWith('ESLint found too many warnings')) {
       lintErrors = true;
@@ -2844,9 +3504,14 @@ export function extractTestRunObservation({
     }
   }
 
+  const jvmRun = analysis?.testRunSegments.some(run => run.isJvm);
   let passed;
   if (knownMixFailure || cancelled || timedOut || lintErrors || failedCases.length > 0) {
     passed = false;
+  } else if (succeeded && jvmRun && readTestSummary(lines) === false) {
+    passed = false;
+  } else if (succeeded && jvmRun && reportsNoJvmTests(lines)) {
+    passed = null;
   } else if (conclusive) {
     passed = succeeded;
   } else {
@@ -3457,6 +4122,9 @@ export function captureObservationsForEvent({
         facts.problems = gitObs.problems.join('; ').slice(0, 4000);
       }
     }
+    if (gitRes.incompleteDetail) {
+      facts.git_diff_incomplete_detail = String(gitRes.incompleteDetail).slice(0, 1000);
+    }
     if (gitRes.missing && (gitRes.git || eventType !== 'start')) {
       missing.push(gitRes.missing);
     }
@@ -3649,6 +4317,18 @@ function noteUnverifiedInputs(prefix, context, eventType, finishStatus, facts) {
   }
 }
 
+// An rm diagnostic on its own does not establish that a checker ran or failed.
+// Keep the input snapshot, but do not revoke an earlier pass on unchanged files.
+function reportsCleanupFailure(command, cwd, outputText) {
+  if (!/\brm\b/.test(command)) return false;
+  const lines = outputText?.trim().split(/\r?\n/);
+  if (!lines?.every(line => /^(?:\S*\/)?rm:\s/.test(line))) return false;
+  return parseShellCommand(command, cwd)?.segments.some(segment => {
+    const tool = segment.tokens.find(token => !RE_ENV_ASSIGN.test(token));
+    return !segment.masked && !segment.filters.length && posix.basename(tool ?? '') === 'rm';
+  });
+}
+
 // Pi and dsh share input snapshots and verification evidence. Host-specific
 // error handling, Git observations and output capture stay in each adapter.
 export function captureStackObservations({
@@ -3659,6 +4339,8 @@ export function captureStackObservations({
   fileChecks = [], fileStartDigests = null, shellCommand = command,
   facts, missing, testRuns,
 }) {
+  const cleanupFailed = tool === 'bash' && (isError || exitCode > 0) && !outputTruncated &&
+    reportsCleanupFailure(shellCommand, cwd, outputText);
   const headPackageLock = isGuardEnabled('head-package-gate-lock', { disabledRules });
   const observeInputs = cwd && (eventType === 'start' ||
     (eventType === 'tool_result' && ['edit', 'write', 'bash'].includes(tool)) ||
@@ -3724,7 +4406,7 @@ export function captureStackObservations({
   }
 
   if (eventType === 'tool_result' && cwd) {
-    if (tool === 'bash' && command) {
+    if (tool === 'bash' && command && !cleanupFailed) {
       const repoRoot = canonicalPath(checkoutRoot(cwd));
       const gitRevSha = gitObs?.diff_sha256 ?? (!gitObs?.dirty && gitObs?.head_sha ? sha256Prefixed(gitObs.head_sha) : null);
       const tsDigest = tsDigestInfo?.digest ?? null;
@@ -3912,7 +4594,7 @@ export function captureStackObservations({
   for (const check of fileChecks) {
     const { prefix } = check;
     const digest = facts[`${prefix}_input_digest`];
-    if (eventType === 'tool_result' && tool === 'bash' && shellCommand && cwd && digest && !cancelled && !timedOut) {
+    if (eventType === 'tool_result' && tool === 'bash' && shellCommand && cwd && digest && !cleanupFailed && !cancelled && !timedOut) {
       const { passing, failed, attempted, cannotRun, folder: unavailableDir } =
         fileCheckOutcome(check, { command: shellCommand, cwd, isError, exitCode, outputText, testRuns });
       // A check that started before an edit says nothing about the files after it.

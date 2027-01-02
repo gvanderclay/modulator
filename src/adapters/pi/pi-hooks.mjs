@@ -5,7 +5,7 @@
 // with adapter-captured observations, delivers Engine decisions through the Pi adapter,
 // and reports actual delivery outcomes back to `engine.reportDelivery(...)`.
 
-import { lstatSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { stackFileFacts } from '../stack-signals.mjs';
 import { frameworkFacts } from '../framework-context.mjs';
@@ -26,6 +26,7 @@ import {
   captureStackObservations,
   checkoutRoot,
   findRetiredScratchTestChecks,
+  formatObservationBytes,
   hasTestFileTargets,
   isGitDiffCommand,
   isPathOutsideCheckout,
@@ -34,9 +35,15 @@ import {
   runGit,
   sha256Prefixed,
 } from './observations.mjs';
-import { citesSource, describeFinding, findingsToAnswer, listFindings, priorRepairFindings, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
+import { citesSource, describeFinding, effectiveReviewVerdict, explainRequirementQuoteFailure, explainSourceCitationFailure, findingsToAnswer, hasOnlyVacuousEffectiveBlockers, listFindings, priorRepairFindings, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
 import { splitReport } from '../../harness/review.mjs';
-import { reviewFinishFields, splitThinking } from './spawn-review.mjs';
+import {
+  classifyVerificationCommandEvidence,
+  extractVerificationCommandFacts,
+  formatPlannedModeScopeGapHold,
+  reconstructVerificationLedger,
+} from '../../junior-protocol.mjs';
+import { isVacuousBlockingFinding, reviewFinishFields, splitThinking } from './spawn-review.mjs';
 import { resolveWitnessModel } from '../../config/user-config.mjs';
 import { GENERIC_RECHECK_PROMPT } from './spec-verifier.mjs';
 import { formatReplayMessage, formatWitnessMessage, oneLine } from './witness.mjs';
@@ -46,7 +53,8 @@ import { reviewTestScopeRefusal } from '../../review-test-scope.mjs';
 import { createStackSession, finishStackEvidence } from '../stack-session.mjs';
 import { readShellCommand, RE_SHELL_REWRITE, SHELL_TOOLS } from '../../detectors/helpers.mjs';
 import {
-  exitCodeProves, powerShellToPosix, readPowerShellResult, splitShellCommand, testCaseName, testCheckKey,
+  exitCodeProves, parseJvmTestInvocation, parseShellCommand, powerShellToPosix, readPowerShellResult, readTestSummary, reportsNoJvmTests,
+  splitShellCommand, testCaseName, testCheckKey,
 } from '../../shell-command.mjs';
 import { PARENT_LIMIT_REASONS, describeUnresolvedChecks, stopsReviews } from '../unresolved-checks.mjs';
 import { formatModulatorNotes } from '../reminder-format.mjs';
@@ -70,7 +78,16 @@ import { buildRetrySideEffectNote } from './retry-guard.mjs';
 import { buildSchemaQueryCouplingNote } from './schema-query-guard.mjs';
 import { buildAcquireReleaseExitNote } from './acquire-release-guard.mjs';
 import { buildDimensionalSeamNote } from './dimensional-guard.mjs';
-import { classifyVerifiedTestsFromCommand, evaluateRothermelVerifyGate, sourceChangedSinceCheck } from './rothermel-verify.mjs';
+import {
+  classifyModuleVerificationScope,
+  classifyVerifiedTestsFromCommand,
+  createPassingSelectionRetentionTracker,
+  detectUnavailableTestServices,
+  explainRothermelVerifyGate,
+  extractSearchTestHitPaths,
+  moduleCoveredByVerification,
+  sourceChangedSinceCheck,
+} from './rothermel-verify.mjs';
 import { buildHoareSharedMutableNote } from './hoare-shared-guard.mjs';
 import { buildCrossFileSinkTaintNote } from './sink-taint-guard.mjs';
 import { buildTraceTestFlawSliceNote, formatProductionCallChainSlices } from './trace-test-flaw-slicer.mjs';
@@ -92,7 +109,90 @@ import {
   provisionWorkbenchDir,
 } from './workbench-falsifier.mjs';
 import { createLateSpecRecallTracker } from './late-spec-recall.mjs';
-import { createContradictoryEvidenceTracker } from './contradictory-evidence.mjs';
+import { createContradictoryEvidenceTracker, isBaselineTestFilePath } from './contradictory-evidence.mjs';
+import { createProbeRatchet } from './probe-ratchet.mjs';
+import { createSiblingSearchTracker } from './search-ledger.mjs';
+import { createVerificationIntegrityTracker } from './verification-integrity.mjs';
+import { analyzeRequirementInteractions, createInteractionCoverageTracker } from './interaction-coverage.mjs';
+import { createRepairReproGate, extractBashWrittenProductionPaths } from './repair-repro-gate.mjs';
+import { createDiscoveredPathRadar } from './discovered-path-radar.mjs';
+import {
+  analyzeFalsificationAndPublicContracts,
+  createFalsificationContractTracker,
+} from './falsification-contract-audit.mjs';
+import {
+  analyzeRepresentationConsumerSweep,
+  createRepresentationConsumerTracker,
+} from './representation-consumer-sweep.mjs';
+import {
+  analyzeContextVariationFalsification,
+  createContextVariationTracker,
+} from './context-variation-audit.mjs';
+import { createSetupWeakeningTracker } from './setup-weakening-audit.mjs';
+import { createWorkbenchSoftFailureTracker } from './workbench-soft-failure.mjs';
+import {
+  analyzeConvergentPathAgreement,
+  createConvergentPathTracker,
+} from './convergent-path-agreement.mjs';
+import {
+  analyzeSnapshotRollbackFidelity,
+  createSnapshotRollbackTracker,
+} from './snapshot-rollback-fidelity.mjs';
+import {
+  analyzeEvaluatorRegistrationParity,
+  createEvaluatorParityTracker,
+} from './evaluator-registration-parity.mjs';
+import {
+  analyzeRecursionCutoffAndSymbolicStop,
+  createRecursionCutoffTracker,
+} from './recursion-cutoff-audit.mjs';
+import {
+  analyzeExpectedOutputFormat,
+  createExpectedOutputFormatTracker,
+} from './expected-output-format.mjs';
+import {
+  analyzeSiblingContinuationScope,
+  createSiblingContinuationTracker,
+} from './sibling-continuation-audit.mjs';
+import {
+  analyzeContainerGateAndInheritanceInvalidation,
+  createContainerInheritanceTracker,
+} from './container-inheritance-audit.mjs';
+import {
+  analyzePartialLoadWriteSet,
+  createPartialLoadWriteSetTracker,
+} from './partial-load-write-set-audit.mjs';
+import {
+  analyzeBoundaryPurityAndStdoutContract,
+  createBoundaryPurityTracker,
+} from './boundary-purity-audit.mjs';
+import {
+  analyzeExceptionScopeAndCachedDelegate,
+  createExceptionAndCachedDelegateTracker,
+} from './exception-and-cached-delegate-audit.mjs';
+import {
+  analyzeLifecycleAndProvenance,
+  createLifecycleAndProvenanceTracker,
+} from './lifecycle-and-provenance-audit.mjs';
+import {
+  analyzePostF0PreservationDelta,
+  createPostF0PreservationTracker,
+} from './post-f0-preservation-audit.mjs';
+import {
+  analyzeHiddenSymbolAndReasonPair,
+  createHiddenSymbolAndReasonPairTracker,
+} from './hidden-symbol-and-reason-pair-audit.mjs';
+import {
+  analyzeExternalConsumerContract,
+  createExternalConsumerContractTracker,
+} from './external-consumer-contract-audit.mjs';
+import {
+  createPanicOperatorSweepTracker,
+  extractChangedLineSlices,
+} from './panic-operator-sweep.mjs';
+import {
+  analyzeIndependentObserverGaps,
+} from './independent-observer-audit.mjs';
 
 const MAX_GUARD_NOTES = 4; // In a session, for each guard.
 /** Built-in guards that compare the text before and after an edit, in the order of their notes. */
@@ -213,6 +313,36 @@ function passingTailAfterEdit(command, cwd) {
   return command.slice(next.start);
 }
 
+// Recognize direct JVM test invocations for guidance only. They do not certify
+// affected-file coverage for the separate finish gate.
+function isJvmTestCommand(command, output) {
+  const segment = parseShellCommand(command)?.segments.at(-1);
+  if (!segment || segment.masked || segment.expands || segment.dynamicPath) return false;
+  return Boolean(parseJvmTestInvocation(segment.tokens)) && !reportsNoJvmTests(output.split(/\r?\n/));
+}
+
+// The general coverage classifier accepts compile-only checks. For first-green
+// guidance, a recognized native command must actually run tests.
+function isAuditTestCommand(command, cwd, output) {
+  const segment = parseShellCommand(command)?.segments.at(-1);
+  if (segment && !segment.masked && !segment.expands && !segment.dynamicPath) {
+    const start = segment.tokens.findIndex(token => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token));
+    const [tool, sub, ...args] = segment.tokens.slice(start);
+    if (tool === 'cargo' && (sub === 'test' || (sub === 'nextest' && args[0] === 'run'))) {
+      return !args.some(arg => /^(?:--no-run|--list|--help|-h)$/.test(arg));
+    }
+    if (tool === 'go' && sub === 'test') {
+      return !args.some(arg => /^--?(?:c|n|h|help|list(?:=.*)?)$/.test(arg));
+    }
+    if (tool === 'make') {
+      return !segment.tokens.some(arg => /^(?:-n|--dry-run|--just-print|--recon)$/.test(arg)) &&
+        extractVerificationCommandFacts(segment.raw, { cwd }).some(fact => fact.runner.startsWith('make '));
+    }
+    if (tool === 'mix' && sub === 'test') return !args.includes('--help');
+  }
+  return classifyVerifiedTestsFromCommand(command, cwd).isTestRun || isJvmTestCommand(command, output);
+}
+
 function normalizeUsage(usage) {
   const result = {};
   if (!usage) return result;
@@ -268,6 +398,9 @@ export function extractCommandFromInput(toolName, input) {
     ? input.command.slice(0, 32768)
     : undefined;
 }
+
+const RE_SEARCH_OR_LIST_SHELL_CMD =
+  /\b(?:git\s+grep|git\s+ls-files|rg|ripgrep|egrep|fgrep|grep|find|fd|ls)\b/;
 
 // Rules and checks know one shell tool, `bash`. Pi's `powershell` takes the same input and returns
 // the same result, so only its commands need another reading.
@@ -379,6 +512,7 @@ export function createPiHookController({
   onToolResultActivity = null, // (outcomes, tool with a built-in note or null), after handing off the result or steer.
   onFirstFinishAttempt = null, // ({ cwd, baseSha, turn, leafId }) before the build's first finish evaluation.
   onFinishResult = null,
+  onAuditDecision = null,
   onExtraCheck = null, // (name, result) after a second look, witness check or witness replay, also if it was skipped.
   onUserSteer = null,
   rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
@@ -392,6 +526,7 @@ export function createPiHookController({
   // Opt-in spec-first executable finish verifier: { mode, modelReference, prepare(params), evaluate(prepared, params), replay(held, params) }.
   specVerifier = null,
   getSpecPath = null,
+  getSpecText = null,
   lateSpecRecallThresholds = null,
   workbenchDir: explicitWorkbenchDir = null,
   scratchDir: controllerScratchDir = null,
@@ -498,23 +633,127 @@ export function createPiHookController({
   const packCoveredBanners = new Set();
   let postCompactionWorkbench = null;
 
-  // $0-LLM Rothermel scoped verify-after-edit & RDEPS affected test cone state (1-shot finish gate).
+  // $0-LLM Rothermel scoped verify-after-edit & RDEPS affected test cone state (1-shot finish gate + repair scope-loss protection).
   const rothermelEditedSinceCheck = new Set();
   const rothermelAllEditedSources = new Set();
   const rothermelLastCheckedContent = new Map();
   const rothermelVerifiedTests = new Set();
+  const rothermelEverVerifiedTests = new Set();
+  const rothermelPendingModules = new Set();
+  const rothermelNarrowedAfterPassModules = new Set();
+  const rothermelNarrowedWarnedModules = new Set();
+  const rothermelPriorHoldContent = new Map();
+  const rothermelUnavailableDrivers = new Set();
+  const rothermelUnavailableSuites = new Set();
+  const rothermelSearchHitTests = new Set();
   let rothermelRefusals = 0;
+  let rothermelRepairScopeRefusals = 0;
+  const passingSelectionRetention = createPassingSelectionRetentionTracker();
+  // A later passing command can establish a new content snapshot without
+  // covering every previously green module. Keep those obligations separate.
+  function recordRothermelEdit(rel, sourceChanged) {
+    rothermelEditedSinceCheck.add(rel);
+    rothermelVerifiedTests.clear();
+    if (sourceChanged) {
+      for (const file of rothermelEverVerifiedTests) {
+        if (file.endsWith('.py') === rel.endsWith('.py')) rothermelPendingModules.add(file);
+      }
+    }
+  }
+
   const lateSpecRecall = createLateSpecRecallTracker({
     getSpecPath,
     ...(lateSpecRecallThresholds ?? {}),
   });
   const contradictoryEvidence = createContradictoryEvidenceTracker();
+  const probeRatchet = createProbeRatchet();
+  const siblingSearch = createSiblingSearchTracker();
+  const verificationIntegrity = createVerificationIntegrityTracker();
+  const interactionCoverage = createInteractionCoverageTracker();
+  const repairReproGate = createRepairReproGate({ maxBlocksPerRound: 1 });
+  const discoveredPathRadar = createDiscoveredPathRadar();
+  const falsificationContract = createFalsificationContractTracker();
+  const reviewerAuditTelemetry = {
+    representationConsumersDelivered: 0,
+    contextVariationDelivered: 0,
+    nestedBindingAdvisoryDelivered: 0,
+    setupWeakeningDelivered: 0,
+    falsificationContractsDelivered: 0,
+    convergentPathsDelivered: 0,
+    snapshotRollbackDelivered: 0,
+    evaluatorParityDelivered: 0,
+    recursionCutoffDelivered: 0,
+    expectedOutputFormatDelivered: 0,
+    siblingContinuationDelivered: 0,
+    containerInheritanceDelivered: 0,
+    partialLoadWriteSetDelivered: 0,
+    boundaryPurityDelivered: 0,
+    exceptionAndCachedDelegateDelivered: 0,
+    lifecycleAndProvenanceDelivered: 0,
+    postF0PreservationDelivered: 0,
+    hiddenSymbolAndReasonPairDelivered: 0,
+    externalConsumerContractDelivered: 0,
+    independentObserverDelivered: 0,
+    postPanicOperatorSweepDelivered: 0,
+  };
+  const representationConsumers = createRepresentationConsumerTracker();
+  const contextVariation = createContextVariationTracker();
+  const setupWeakening = createSetupWeakeningTracker();
+  const workbenchSoftFailure = createWorkbenchSoftFailureTracker();
+  const convergentPaths = createConvergentPathTracker();
+  const snapshotRollback = createSnapshotRollbackTracker();
+  const evaluatorParity = createEvaluatorParityTracker();
+  const recursionCutoff = createRecursionCutoffTracker();
+  const expectedOutputFormat = createExpectedOutputFormatTracker();
+  const siblingContinuation = createSiblingContinuationTracker();
+  const containerInheritance = createContainerInheritanceTracker();
+  const partialLoadWriteSet = createPartialLoadWriteSetTracker();
+  const boundaryPurity = createBoundaryPurityTracker();
+  const exceptionAndCachedDelegate = createExceptionAndCachedDelegateTracker({
+    onDecision: (decision) => onAuditDecision?.(decision),
+  });
+  const lifecycleAndProvenance = createLifecycleAndProvenanceTracker();
+  const postF0Preservation = createPostF0PreservationTracker();
+  const hiddenSymbolAndReasonPair = createHiddenSymbolAndReasonPairTracker();
+  const externalConsumerContract = createExternalConsumerContractTracker();
+  const panicOperatorSweep = createPanicOperatorSweepTracker();
+  let modeScopeHoldDelivered = false;
+  let lastStoppedFinishKey = null;
+  let lastKnownMatrixRows = [];
+  let f0LifecycleSnapshot = null;
+  let preReviewHoldDelivered = false;
+  const reviewRoundTelemetry = [];
+  const citedReviewPaths = new Set();
+  const acceptedRepairInvariants = [];
+  const oversizedChangeHoldKeys = new Set();
+  let latestFinishBaselineRecs = [];
+
+  function recordAcceptedRepairInvariants(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    for (const item of items) {
+      if (!item?.path || !item?.summary) continue;
+      if (acceptedRepairInvariants.some((x) => x.path === item.path && x.summary === item.summary)) {
+        continue;
+      }
+      acceptedRepairInvariants.push(item);
+      if (acceptedRepairInvariants.length > 24) {
+        acceptedRepairInvariants.shift();
+      }
+    }
+  }
   const evidenceRevision = git => git?.diff_sha256 ??
     (git?.dirty === false && git.head_sha ? sha256Prefixed(git.head_sha) : null);
+
+  function verifiedSiblingPaths(git) {
+    if (!siblingSearch.getState().ruledOutPaths.length) return [];
+    const current = git ?? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git;
+    return siblingSearch.getState(evidenceRevision(current), sessionCwd).ruledOutPaths;
+  }
 
   // Observed passing shell commands for deterministic evidence-linked certification checks.
   const observedPassingCommands = new Set();
   const observedPassingCommandsSinceLastEdit = new Set();
+  let passedRepositoryTestSinceEdit = false;
   const allSessionEditedPaths = new Set();
   const reportedReuseClasses = new Set();
   let hasEditedFile = false;
@@ -523,6 +762,29 @@ export function createPiHookController({
 
   const roleDisabledRules = () => role === 'build' ? buildDisabledRules : disabledRules;
   const guardOn = (id) => isGuardEnabled(id, { model, disabledRules: roleDisabledRules() });
+
+  function resolveAttachedSpecText() {
+    if (typeof getSpecText === 'function') {
+      const txt = getSpecText();
+      if (typeof txt === 'string' && txt.length > 0) return txt;
+    }
+    if (typeof adapter.getAttachedSpecText === 'function') {
+      const txt = adapter.getAttachedSpecText();
+      if (typeof txt === 'string' && txt.length > 0) return txt;
+    }
+    if (typeof getSpecPath === 'function') {
+      const rawPath = getSpecPath();
+      if (typeof rawPath === 'string' && rawPath.trim()) {
+        try {
+          const st = lstatSync(rawPath);
+          if (st.isFile() && st.size <= 512 * 1024) return readFileSync(rawPath, 'utf8');
+        } catch {
+          // Ignore unreadable external spec paths.
+        }
+      }
+    }
+    return '';
+  }
 
   // Compaction and test feedback share the current model, mode and project overrides.
   const workbenchEnabled = () => role === 'build' && adapter.getMode() === 'active' && guardOn('workbench-compaction-bridge');
@@ -790,12 +1052,15 @@ export function createPiHookController({
   }
 
   /** Explain why a build finished without a due review when automatic reviews were enabled. */
-  function describeSkippedReview(decision) {
+  function describeSkippedReview(decision, observations = null) {
     if (role !== 'build') return null;
     const skipped = decision.records?.find(isSuppressedReview);
     if (!skipped) {
-      return decision.review_undetermined && !reviewScope?.problem
-        ? 'Git could not provide a complete diff of the changes' : null;
+      if (!decision.review_undetermined || reviewScope?.problem) return null;
+      const detail = observations?.facts?.git_diff_incomplete_detail;
+      return detail
+        ? `Git could not provide a complete diff of the changes (${detail})`
+        : 'Git could not provide a complete diff of the changes';
     }
     const reason = skipped.decision.suppression_reason;
     if (PARENT_LIMIT_REASONS[reason]) return PARENT_LIMIT_REASONS[reason];
@@ -830,7 +1095,7 @@ export function createPiHookController({
     }
     result.incompleteVerification = [
       unresolved.message,
-      ...(reviewSkipReason ? ['The current changes did not get a self-review.'] : []),
+      ...(reviewSkipReason ? [`The current changes did not get a self-review: ${reviewSkipReason}.`] : []),
     ].join('\n');
     if (reviewSkipReason) reviewSkipsTold.add(lastObservedRevision);
     if (unresolved.key !== unresolvedTold) warnUser(result.incompleteVerification, ctx);
@@ -980,11 +1245,79 @@ export function createPiHookController({
     rothermelAllEditedSources.clear();
     rothermelLastCheckedContent.clear();
     rothermelVerifiedTests.clear();
+    rothermelEverVerifiedTests.clear();
+    rothermelPendingModules.clear();
+    rothermelNarrowedAfterPassModules.clear();
+    rothermelNarrowedWarnedModules.clear();
+    rothermelPriorHoldContent.clear();
+    rothermelUnavailableDrivers.clear();
+    rothermelUnavailableSuites.clear();
+    rothermelSearchHitTests.clear();
     rothermelRefusals = 0;
+    rothermelRepairScopeRefusals = 0;
+    passingSelectionRetention.reset();
     lateSpecRecall.reset();
     contradictoryEvidence.reset();
+    probeRatchet.reset();
+    siblingSearch.reset();
+    verificationIntegrity.reset();
+    interactionCoverage.reset();
+    repairReproGate.reset();
+    discoveredPathRadar.reset();
+    falsificationContract.reset();
+    reviewerAuditTelemetry.representationConsumersDelivered = 0;
+    reviewerAuditTelemetry.contextVariationDelivered = 0;
+    reviewerAuditTelemetry.nestedBindingAdvisoryDelivered = 0;
+    reviewerAuditTelemetry.setupWeakeningDelivered = 0;
+    reviewerAuditTelemetry.falsificationContractsDelivered = 0;
+    reviewerAuditTelemetry.convergentPathsDelivered = 0;
+    reviewerAuditTelemetry.snapshotRollbackDelivered = 0;
+    reviewerAuditTelemetry.evaluatorParityDelivered = 0;
+    reviewerAuditTelemetry.recursionCutoffDelivered = 0;
+    reviewerAuditTelemetry.expectedOutputFormatDelivered = 0;
+    reviewerAuditTelemetry.siblingContinuationDelivered = 0;
+    reviewerAuditTelemetry.containerInheritanceDelivered = 0;
+    reviewerAuditTelemetry.partialLoadWriteSetDelivered = 0;
+    reviewerAuditTelemetry.boundaryPurityDelivered = 0;
+    reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered = 0;
+    reviewerAuditTelemetry.lifecycleAndProvenanceDelivered = 0;
+    reviewerAuditTelemetry.postF0PreservationDelivered = 0;
+    reviewerAuditTelemetry.hiddenSymbolAndReasonPairDelivered = 0;
+    reviewerAuditTelemetry.externalConsumerContractDelivered = 0;
+    reviewerAuditTelemetry.independentObserverDelivered = 0;
+    reviewerAuditTelemetry.postPanicOperatorSweepDelivered = 0;
+    representationConsumers.reset();
+    contextVariation.reset();
+    setupWeakening.reset();
+    workbenchSoftFailure.reset();
+    convergentPaths.reset();
+    snapshotRollback.reset();
+    evaluatorParity.reset();
+    recursionCutoff.reset();
+    expectedOutputFormat.reset();
+    siblingContinuation.reset();
+    containerInheritance.reset();
+    partialLoadWriteSet.reset();
+    boundaryPurity.reset();
+    exceptionAndCachedDelegate.reset();
+    lifecycleAndProvenance.reset();
+    postF0Preservation.reset();
+    hiddenSymbolAndReasonPair.reset();
+    externalConsumerContract.reset();
+    panicOperatorSweep.reset();
+    modeScopeHoldDelivered = false;
+    lastStoppedFinishKey = null;
+    lastKnownMatrixRows = [];
+    f0LifecycleSnapshot = null;
+    preReviewHoldDelivered = false;
+    reviewRoundTelemetry.length = 0;
+    citedReviewPaths.clear();
+    acceptedRepairInvariants.length = 0;
+    oversizedChangeHoldKeys.clear();
+    latestFinishBaselineRecs = [];
     observedPassingCommands.clear();
     observedPassingCommandsSinceLastEdit.clear();
+    passedRepositoryTestSinceEdit = false;
     hasEditedFile = false;
     observedFailedTestCommands.clear();
     adapter.resetSession(sessionId, sessionCwd);
@@ -1000,6 +1333,22 @@ export function createPiHookController({
     if (currentMode === 'off') {
       updateUiStatus(ctx);
       return { started: true, mode: 'off', event: null, decision: null, outcomes: [] };
+    }
+
+    if (event.switchedFromChat && role !== 'chat') {
+      systemPromptRules.delete(role);
+      captureObservationsForEvent({
+        cwd: sessionCwd,
+        eventType: 'start',
+        disabledRules: roleDisabledRules(),
+        role,
+        elapsedMs: elapsedMs(),
+        maxElapsedMs,
+        ...stackSession.contexts(),
+      });
+      engineMode = currentMode;
+      updateUiStatus(ctx);
+      return { started: true, mode: currentMode, event: null, decision: null, outcomes: [] };
     }
 
     return emitSessionStart(currentMode, ctx, event.facts);
@@ -1124,7 +1473,9 @@ export function createPiHookController({
     compactedReminders = [...new Set(seqs)];
     adapter.forgetStartRules(sessionId, compactedReminders);
     startedRoles.clear();
-    postCompactionWorkbench = workbenchEnabled() ? { anchored: hasWorkbenchManifest(context) } : null;
+    const anchored = hasWorkbenchManifest(context);
+    postCompactionWorkbench = workbenchEnabled() ? { anchored } : null;
+    if (!anchored) guardKeysSeen.delete('workbench-compaction-bridge');
     lateSpecRecall.onCompaction();
   }
 
@@ -1203,6 +1554,10 @@ export function createPiHookController({
       }
       if (event.review_result) {
         reviewRound += 1;
+        for (const f of listFindings(event.review_result)) {
+          const fp = typeof f?.path === 'string' ? f.path.trim().replaceAll('\\', '/').replace(/^\.\//, '') : '';
+          if (fp) citedReviewPaths.add(fp);
+        }
         const { verdict } = event.review_result;
         if (verdict !== 'pass') repairRound += 1;
         if (verdict === 'pass' || verdict === 'needs-fix') {
@@ -1214,6 +1569,9 @@ export function createPiHookController({
         openReview = null;
         if (lastReview?.verdict !== 'pass') lastReview = null;
       }
+    }
+    if (openReview && lastReview?.verdict === 'needs-fix' && guardOn('repair-repro-before-edit')) {
+      repairReproGate.beginRepairRound(reviewRound);
     }
     if (repairRound) phase = sanitizePhase(`repair-${repairRound}`);
 
@@ -1431,7 +1789,7 @@ export function createPiHookController({
       currentMode === 'active' &&
       (toolName === 'edit' || toolName === 'write') &&
       Boolean(pathVal) &&
-      ['unread-coherence', 'codegen-provenance', ...EDIT_GUARDS.map(([id]) => id)].some(guardOn)
+      ['unread-coherence', 'codegen-provenance', 'post-panic-operator-sibling-sweep', ...EDIT_GUARDS.map(([id]) => id)].some(guardOn)
         ? readBoundedCheckoutText(sessionCwd, pathVal)
         : null;
 
@@ -1583,6 +1941,34 @@ export function createPiHookController({
       ? readPowerShellResult(readable, exitCode, rawText, isError)
       : { command: readable, exitCode };
 
+    const shellCommand = SHELL_TOOLS.has(toolName) ? checked.command?.trim() : null;
+    const editCommand = shellCommand ?? (hostTool === 'powershell' ? rawCommand?.trim() : null);
+    // Rewrites can take effect even when a subsequent command fails.
+    const tail = editCommand ? passingTailAfterEdit(editCommand, sessionCwd) : null;
+    const succeeded = !cancelled && !timedOut && !isError;
+    const inCheckout = Boolean(pathVal && resolveInsideCheckout(sessionCwd, pathVal).ok);
+    const directEdit = succeeded && (toolName === 'edit' || toolName === 'write') && inCheckout;
+    const shellPassed = succeeded && shellCommand && checked.exitCode === 0;
+    const jvmOutput = shellPassed && /\b(?:gradlew?|mvnw?)\b/i.test(shellCommand)
+      ? rawText.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/) : [];
+    const failedJvmRun = jvmOutput.length > 0 && readTestSummary(jvmOutput) === false;
+    const emptyJvmRun = !failedJvmRun && reportsNoJvmTests(jvmOutput);
+    const integrityCheck =
+      role === 'build' && currentMode === 'active' && !cancelled && !timedOut &&
+      (guardOn('verification-integrity') || guardOn('repetitive-new-test-breadth'))
+        ? verificationIntegrity.observeToolResult({
+            cwd: sessionCwd,
+            toolName,
+            pathVal,
+            command: checked.command ?? rawCommand ?? '',
+            passed: Boolean(shellPassed && !failedJvmRun),
+            emptyJvmRun,
+          })
+        : { taintedVerification: false };
+    // Keep the raw event and failures. A substituted success cannot establish
+    // a stack digest, clear a prior failure, or satisfy a command-only obligation.
+    const withholdPass = emptyJvmRun || (shellPassed && (integrityCheck.externalOnly ||
+      (guardOn('verification-integrity') && integrityCheck.taintedVerification)));
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
       disabledRules: roleDisabledRules(),
@@ -1591,8 +1977,8 @@ export function createPiHookController({
       tool: toolName,
       path: pathVal ?? null,
       writtenContent: inputObj.content,
-      command: checked.command,
-      commandUnreadable: Boolean(commandVal) && !checked.command,
+      command: withholdPass ? null : checked.command,
+      commandUnreadable: withholdPass || (Boolean(commandVal) && !checked.command),
       isError,
       exitCode: checked.exitCode,
       outputExcerpt: outputSummary.output_excerpt,
@@ -1670,7 +2056,9 @@ export function createPiHookController({
         turn,
         seq: v2Event.seq,
         gitRevision: evidenceRevision(observations.git),
-        outputExcerpt: outputSummary.output_excerpt ?? '',
+        // The pytest failure summary can follow a long traceback. The ledger
+        // extracts node IDs before retaining its bounded excerpt.
+        outputExcerpt: rawText,
       });
       for (const tr of observations.test_runs) {
         if (typeof tr?.command !== 'string' || tr.passed == null) continue;
@@ -1685,39 +2073,131 @@ export function createPiHookController({
       }
     }
 
-    // A rewrite can take effect even if a later command in the list fails.
-    // PowerShell redirects can edit files even when we cannot verify the command's exit status.
-    const shellCommand = SHELL_TOOLS.has(toolName) ? checked.command?.trim() : null;
-    const editCommand = shellCommand ?? (hostTool === 'powershell' ? rawCommand?.trim() : null);
-    const tail = editCommand ? passingTailAfterEdit(editCommand, sessionCwd) : null;
-    const succeeded = !cancelled && !timedOut && !isError;
-    const inCheckout = Boolean(pathVal && resolveInsideCheckout(sessionCwd, pathVal).ok);
-    const directEdit = succeeded && (toolName === 'edit' || toolName === 'write') && inCheckout;
-    const shellPassed = succeeded && shellCommand && checked.exitCode === 0;
+    let greenTestRun = false;
+    const auditCommand = tail ?? shellCommand;
+    const isDetectedTestRun = Boolean(auditCommand && isAuditTestCommand(auditCommand, sessionCwd, rawText));
+    const rawLines = rawText.split(/\r?\n/);
+    const observedTestFailure = Boolean(
+      observations.test_runs?.some((run) => run.passed === false) ||
+      (isDetectedTestRun && readTestSummary(rawLines) === false),
+    );
+    const ranZeroTests = isDetectedTestRun && (reportsZeroTests(rawText) || reportsNoJvmTests(rawLines));
+    if (role === 'build' && currentMode === 'active' && auditCommand &&
+        !cancelled && !timedOut && !withholdPass &&
+        (guardOn('test-setup-weakening-audit') || guardOn('falsification-contract-audit') ||
+          guardOn('representation-consumer-sweep') || guardOn('context-variation-falsification') ||
+          guardOn('convergent-path-agreement') || guardOn('snapshot-rollback-fidelity') ||
+          guardOn('evaluator-registration-parity') || guardOn('recursion-cutoff-audit') ||
+          guardOn('expected-output-format-validity') || guardOn('sibling-continuation-audit') ||
+          guardOn('container-inheritance-audit') || guardOn('partial-load-write-set-audit') ||
+          guardOn('boundary-purity-audit') || guardOn('exception-and-cached-delegate-audit') ||
+          guardOn('lifecycle-and-provenance-audit') || guardOn('post-f0-preservation-audit') ||
+          guardOn('hidden-symbol-and-reason-pair-audit') || guardOn('external-consumer-contract-audit')) &&
+        isDetectedTestRun &&
+        !ranZeroTests) {
+      greenTestRun = shellPassed && !observedTestFailure;
+      if (guardOn('test-setup-weakening-audit') &&
+          (greenTestRun || observedTestFailure || isError || checked.exitCode > 0)) {
+        setupWeakening.observeTestRun({
+          cwd: sessionCwd,
+          command: auditCommand,
+          passed: Boolean(greenTestRun),
+          editedPaths: [...allSessionEditedPaths],
+          baseRef: buildStart?.head || 'HEAD',
+        });
+      }
+    }
+
+    let pendingReproAuditNote = null;
     if (role === 'build' && currentMode === 'active' && succeeded) {
+      if (guardOn('repair-repro-before-edit') && (directEdit || SHELL_TOOLS.has(toolName))) {
+        const reproCheck = repairReproGate.checkToolCall({
+          cwd: sessionCwd,
+          toolName,
+          pathVal,
+          command: checked.command ?? rawCommand ?? '',
+          verifiedTail: Boolean(tail && shellPassed && !withholdPass && !observedTestFailure &&
+            analyzeVerificationCommand(tail, { cwd: sessionCwd })?.testRunSegments.some(
+              run => run.kind === 'test_run' && !run.isMixCompile && !['lint', 'typecheck'].includes(run.scriptName),
+            )),
+        });
+        if (reproCheck?.block) {
+          pendingReproAuditNote = [
+            `[repair-repro-before-edit] You edited \`${reproCheck.targetPath}\` without a failing reproduction in this repair round.`,
+            'Check the finding against the specification. If it applies, verify the fix with a test or probe that fails on the original behavior. Otherwise reject the finding.',
+            effectiveRejectionHelp(),
+          ].filter(Boolean).join(' ');
+        }
+      }
       lateSpecRecall.observeToolResult({
         cwd: sessionCwd,
         turn,
         toolName,
         pathVal,
-        command: shellPassed ? (checked.command ?? rawCommand ?? null) : null,
+        command: shellPassed && !observedTestFailure ? (checked.command ?? rawCommand ?? null) : null,
         directEdit,
         shellEdited: tail !== null,
         workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? null,
       });
+      if (directEdit && pathVal) {
+        siblingSearch.observeEdit({ cwd: sessionCwd, turn, path: pathVal });
+        discoveredPathRadar.observePathAccess({ cwd: sessionCwd, pathVal, isEdit: true });
+      } else if (toolName === 'read' && inCheckout && pathVal) {
+        discoveredPathRadar.observePathAccess({ cwd: sessionCwd, pathVal, isEdit: false });
+      }
+      if (SHELL_TOOLS.has(toolName) && (checked.command ?? rawCommand)) {
+        for (const bp of extractBashWrittenProductionPaths(sessionCwd, checked.command ?? rawCommand ?? '')) {
+          siblingSearch.observeEdit({ cwd: sessionCwd, turn, path: bp });
+          discoveredPathRadar.observePathAccess({ cwd: sessionCwd, pathVal: bp, isEdit: true });
+          allSessionEditedPaths.add(bp);
+        }
+      }
+    }
+    if (role === 'build' && currentMode === 'active' && !cancelled && !timedOut && SHELL_TOOLS.has(toolName)) {
+      repairReproGate.observeCommandResult({
+        cwd: sessionCwd,
+        command: checked.command ?? rawCommand ?? '',
+        exitCode: checked.exitCode ?? exitCode ?? (isError ? 1 : 0),
+        isError,
+        testPassed: observations.test_runs?.findLast(run => run.command === shellCommand)?.passed,
+        outputText: rawText,
+      });
+      if (guardOn('workbench-soft-failure-guard')) {
+        workbenchSoftFailure.observeCommandResult({
+          command: checked.command ?? rawCommand ?? '',
+          exitCode: checked.exitCode ?? exitCode ?? (isError ? 1 : 0),
+          isError,
+          outputText: rawText,
+          workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+          turn,
+        });
+      }
+      if (!withholdPass && guardOn('discovered-path-radar')) {
+        discoveredPathRadar.observeTestCommand({
+          cwd: sessionCwd,
+          command: checked.command ?? rawCommand ?? '',
+          passed: Boolean(shellPassed && !observedTestFailure),
+        });
+      }
     }
     if (tail !== null || directEdit) {
       hasEditedFile = true;
       observedPassingCommandsSinceLastEdit.clear();
+      passedRepositoryTestSinceEdit = false;
       if (directEdit && pathVal) allSessionEditedPaths.add(pathVal);
     }
-    if (shellPassed) {
+    if (shellPassed && !withholdPass && !observedTestFailure && !ranZeroTests) {
       for (const cmd of new Set([rawCommand, checked.command])) {
         if (typeof cmd !== 'string' || !cmd.trim()) continue;
         rememberPassingCommand(observedPassingCommands, cmd.trim());
         if (tail === null) rememberPassingCommand(observedPassingCommandsSinceLastEdit, cmd.trim());
       }
       if (tail) rememberPassingCommand(observedPassingCommandsSinceLastEdit, tail);
+      if (greenTestRun && !passedRepositoryTestSinceEdit &&
+          classifyVerificationCommandEvidence(auditCommand, { cwd: sessionCwd, workbenchDir: getWorkbenchDir() }) === 'permanent_test' &&
+          !extractVerificationCommandFacts(auditCommand, { cwd: sessionCwd }).some(fact => fact.skippedAllOrEmpty)) {
+        passedRepositoryTestSinceEdit = true;
+      }
     }
 
     // Silent mode: strictly zero mutations to tool result content, isError, or details.
@@ -1737,6 +2217,9 @@ export function createPiHookController({
       resultOutcomes.push(...callTells.outcomes);
     }
     const initialNoteCount = allNotes.length;
+    if (pendingReproAuditNote) {
+      allNotes.push(pendingReproAuditNote);
+    }
     const wasTransformed = Boolean(deliveryCtx.toolResult?.transformed);
 
     if (
@@ -1858,6 +2341,13 @@ export function createPiHookController({
           if (!ranTests(true)) return null;
           return lateSpecRecall.evaluatePostGreen({ cwd: sessionCwd, turn });
         });
+        addGuardNote(allNotes, 'repetitive-new-test-breadth', () => {
+          if (!ranTests(true)) return null;
+          return verificationIntegrity.maybeBuildRepetitiveNewTestNote({
+            cwd: sessionCwd,
+            editedPaths: [...allSessionEditedPaths],
+          });
+        });
       }
       for (const tr of testRuns) {
         if (Array.isArray(tr.passed_cases)) {
@@ -1900,6 +2390,20 @@ export function createPiHookController({
           cwd: sessionCwd, path: pathVal, startLine, limit: inputObj.limit, rawText,
           truncation: event.details?.truncation, result: deliveryCtx.toolResult,
         });
+        if (inCheckout && returnedLines > 0) {
+          siblingSearch.observeRead({
+            cwd: sessionCwd,
+            turn,
+            path: pathVal,
+            startLine,
+            endLine: startLine + returnedLines - 1,
+          });
+          if (guardOn('rothermel-verify') && rothermelSearchHitTests.size < 200) {
+            for (const tp of extractSearchTestHitPaths(sessionCwd, pathVal)) {
+              rothermelSearchHitTests.add(tp);
+            }
+          }
+        }
         if (inCheckout && returnedLines > 0 && guardOn('fisheye-read')) {
           const outline = buildFisheyeOutlineNote(
             sessionCwd,
@@ -1951,8 +2455,59 @@ export function createPiHookController({
       currentMode === 'active' &&
       !cancelled &&
       !timedOut &&
+      toolName === 'find' &&
+      !isError &&
+      rawText
+    ) {
+      if (guardOn('discovered-path-radar')) {
+        discoveredPathRadar.observeSearchOrListOutput({ cwd: sessionCwd, outputText: rawText });
+      }
+      if (guardOn('rothermel-verify') && rothermelSearchHitTests.size < 200) {
+        for (const tp of extractSearchTestHitPaths(sessionCwd, rawText)) {
+          rothermelSearchHitTests.add(tp);
+          if (rothermelSearchHitTests.size >= 200) break;
+        }
+      }
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      !cancelled &&
+      !timedOut &&
       (toolName === 'grep' || SHELL_TOOLS.has(toolName))
     ) {
+      if (!isError && rawText) {
+        siblingSearch.observeSearch({
+          cwd: sessionCwd,
+          turn,
+          toolName,
+          command: checked.command ?? commandVal ?? '',
+          outputText: rawText,
+        });
+        if (SHELL_TOOLS.has(toolName)) {
+          siblingSearch.observeShellInspection({
+            cwd: sessionCwd,
+            turn,
+            command: checked.command ?? commandVal ?? '',
+            outputText: rawText,
+          });
+        }
+        if (guardOn('discovered-path-radar')) {
+          discoveredPathRadar.observeSearchOrListOutput({ cwd: sessionCwd, outputText: rawText });
+        }
+        const effectiveSearchCmd = checked.command ?? commandVal ?? '';
+        if (
+          guardOn('rothermel-verify') &&
+          rothermelSearchHitTests.size < 200 &&
+          (toolName === 'grep' || RE_SEARCH_OR_LIST_SHELL_CMD.test(effectiveSearchCmd))
+        ) {
+          for (const tp of extractSearchTestHitPaths(sessionCwd, rawText)) {
+            rothermelSearchHitTests.add(tp);
+            if (rothermelSearchHitTests.size >= 200) break;
+          }
+        }
+      }
       const zeroQuery = extractZeroHitSearchQuery({
         toolName,
         inputObj,
@@ -1997,6 +2552,62 @@ export function createPiHookController({
     if (
       role === 'build' &&
       currentMode === 'active' &&
+      !cancelled &&
+      !timedOut &&
+      guardOn('post-panic-operator-sibling-sweep')
+    ) {
+      if (SHELL_TOOLS.has(toolName) && (isError || (typeof checked?.exitCode === 'number' && checked.exitCode !== 0))) {
+        panicOperatorSweep.observeCommandResult({
+          output: rawText,
+          exitCode: typeof checked?.exitCode === 'number' && checked.exitCode !== 0 ? checked.exitCode : 1,
+          turn,
+        });
+      } else if (!isError && (toolName === 'edit' || toolName === 'write') && inCheckout && pathVal) {
+        const directOld = typeof inputObj?.oldText === 'string'
+          ? inputObj.oldText
+          : typeof inputObj?.old_string === 'string'
+            ? inputObj.old_string
+            : null;
+        const directNew = typeof inputObj?.newText === 'string'
+          ? inputObj.newText
+          : typeof inputObj?.new_string === 'string'
+            ? inputObj.new_string
+            : null;
+        let oldSlice = directOld;
+        let newSlice = directNew;
+        if (oldSlice === null || newSlice === null) {
+          const afterText = readBoundedCheckoutText(sessionCwd, pathVal);
+          if (typeof tracked?.prevEditContent === 'string' && typeof afterText === 'string') {
+            const diffed = extractChangedLineSlices(tracked.prevEditContent, afterText);
+            oldSlice = diffed.oldText;
+            newSlice = diffed.newText;
+          }
+        }
+        const sweepHit = panicOperatorSweep.observeEdit({
+          filePath: pathVal,
+          oldText: oldSlice ?? '',
+          newText: newSlice ?? '',
+          cwd: sessionCwd,
+          modifiedFiles: [...allSessionEditedPaths],
+          turn,
+        });
+        if (sweepHit?.triggered && sweepHit.note) {
+          reviewerAuditTelemetry.postPanicOperatorSweepDelivered += 1;
+          allNotes.push(sweepHit.note);
+          onAuditDecision?.({
+            guard: 'post-panic-operator-sibling-sweep',
+            decision: 'delivered',
+            kind: sweepHit.panic.kind,
+            siteCount: sweepHit.sites.length,
+            turn,
+          });
+        }
+      }
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
       SHELL_TOOLS.has(toolName) &&
       !isError &&
       !cancelled &&
@@ -2004,36 +2615,525 @@ export function createPiHookController({
       commandVal
     ) {
       addGuardNote(allNotes, 'nonvacuous-test-guard', () => buildNonVacuousTestNote(commandVal, rawText));
+      if (guardOn('repetitive-new-test-breadth')) {
+        const breadthNote = verificationIntegrity.maybeBuildRepetitiveNewTestNote({
+          cwd: sessionCwd,
+          editedPaths: [...allSessionEditedPaths],
+        });
+        if (breadthNote) allNotes.push(breadthNote);
+      }
+      if (guardOn('discovered-path-radar')) {
+        const radarNote = discoveredPathRadar.maybeBuildMidBuildRadarNote(
+          discoveredPathRadar.evaluate({
+            cwd: sessionCwd,
+            editedPaths: [...allSessionEditedPaths],
+          }),
+        );
+        if (radarNote) allNotes.push(radarNote);
+      }
+      if (greenTestRun && allSessionEditedPaths.size > 0) {
+        const baseRef = buildStart?.head || 'HEAD';
+        const firstGreenCandidates = [];
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('expected-output-format-validity')) {
+          const bullets = expectedOutputFormat.peekFirstGreenBullets(
+            analyzeExpectedOutputFormat({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'expected-output-format-validity',
+              bullets,
+              commit: () => expectedOutputFormat.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('convergent-path-agreement')) {
+          const bullets = convergentPaths.peekFirstGreenBullets(
+            analyzeConvergentPathAgreement({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'convergent-path-agreement',
+              bullets,
+              commit: () => convergentPaths.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('snapshot-rollback-fidelity')) {
+          const bullets = snapshotRollback.peekFirstGreenBullets(
+            analyzeSnapshotRollbackFidelity({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'snapshot-rollback-fidelity',
+              bullets,
+              commit: () => snapshotRollback.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('evaluator-registration-parity')) {
+          const bullets = evaluatorParity.peekFirstGreenBullets(
+            analyzeEvaluatorRegistrationParity({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'evaluator-registration-parity',
+              bullets,
+              commit: () => evaluatorParity.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('recursion-cutoff-audit')) {
+          const bullets = recursionCutoff.peekFirstGreenBullets(
+            analyzeRecursionCutoffAndSymbolicStop({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'recursion-cutoff-audit',
+              bullets,
+              commit: () => recursionCutoff.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('sibling-continuation-audit')) {
+          const bullets = siblingContinuation.peekFirstGreenBullets(
+            analyzeSiblingContinuationScope({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'sibling-continuation-audit',
+              bullets,
+              commit: () => siblingContinuation.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('container-inheritance-audit')) {
+          const bullets = containerInheritance.peekFirstGreenBullets(
+            analyzeContainerGateAndInheritanceInvalidation({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'container-inheritance-audit',
+              bullets,
+              commit: () => containerInheritance.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('partial-load-write-set-audit')) {
+          const bullets = partialLoadWriteSet.peekFirstGreenBullets(
+            analyzePartialLoadWriteSet({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'partial-load-write-set-audit',
+              bullets,
+              commit: () => partialLoadWriteSet.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('boundary-purity-audit')) {
+          const bullets = boundaryPurity.peekFirstGreenBullets(
+            analyzeBoundaryPurityAndStdoutContract({
+              cwd: sessionCwd,
+              baseRef,
+              specText: resolveAttachedSpecText(),
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'boundary-purity-audit',
+              bullets,
+              commit: () => boundaryPurity.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('exception-and-cached-delegate-audit')) {
+          const auditMeta = {
+            revision: evidenceRevision(observations.git),
+            turn,
+            round: reviewRound,
+          };
+          const bullets = exceptionAndCachedDelegate.peekFirstGreenBullets(
+            analyzeExceptionScopeAndCachedDelegate({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+            auditMeta,
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'exception-and-cached-delegate-audit',
+              bullets,
+              commit: () => exceptionAndCachedDelegate.markFirstGreenNoteDelivered(auditMeta),
+              skip: (reason) => exceptionAndCachedDelegate.markFirstGreenNoteSkipped(reason, auditMeta),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('lifecycle-and-provenance-audit')) {
+          const bullets = lifecycleAndProvenance.peekFirstGreenBullets(
+            analyzeLifecycleAndProvenance({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'lifecycle-and-provenance-audit',
+              bullets,
+              commit: () => lifecycleAndProvenance.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('hidden-symbol-and-reason-pair-audit')) {
+          const bullets = hiddenSymbolAndReasonPair.peekFirstGreenBullets(
+            analyzeHiddenSymbolAndReasonPair({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'hidden-symbol-and-reason-pair-audit',
+              bullets,
+              commit: () => hiddenSymbolAndReasonPair.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (f0LifecycleSnapshot === null && reviewRound === 0 && guardOn('external-consumer-contract-audit')) {
+          const bullets = externalConsumerContract.peekFirstGreenBullets(
+            analyzeExternalConsumerContract({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'external-consumer-contract-audit',
+              bullets,
+              commit: () => externalConsumerContract.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if ((reviewRound > 0 || postF0Preservation.hasBaseline()) && guardOn('post-f0-preservation-audit')) {
+          const preservationBullets = postF0Preservation.peekPreservationBullets(
+            analyzePostF0PreservationDelta({
+              cwd: sessionCwd,
+              baseRef,
+              baselineFiles: postF0Preservation.getBaselineFiles(),
+            }),
+          );
+          if (preservationBullets.length > 0) {
+            postF0Preservation.markPreservationNoteDelivered();
+            allNotes.push(
+              [
+                '[post-f0-preservation-audit] Before wrapping up verification, check post-F0 invariant preservation against the specification:',
+                ...preservationBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('lifecycle-and-provenance-audit')) {
+          const repairLifecycleBullets = lifecycleAndProvenance.peekRepairBullets(
+            analyzeLifecycleAndProvenance({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (repairLifecycleBullets.length > 0) {
+            lifecycleAndProvenance.markRepairNoteDelivered();
+            allNotes.push(
+              [
+                '[lifecycle-and-provenance-audit] Before wrapping up repair verification, check lifecycle consumer provisioning and request provenance parity:',
+                ...repairLifecycleBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('hidden-symbol-and-reason-pair-audit')) {
+          const repairHiddenBullets = hiddenSymbolAndReasonPair.peekRepairBullets(
+            analyzeHiddenSymbolAndReasonPair({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (repairHiddenBullets.length > 0) {
+            hiddenSymbolAndReasonPair.markRepairNoteDelivered();
+            allNotes.push(
+              [
+                '[hidden-symbol-and-reason-pair-audit] Before wrapping up repair verification, check hidden-symbol namespace isolation and diagnostic reason pairs:',
+                ...repairHiddenBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('external-consumer-contract-audit')) {
+          const repairConsumerBullets = externalConsumerContract.peekRepairBullets(
+            analyzeExternalConsumerContract({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (repairConsumerBullets.length > 0) {
+            externalConsumerContract.markRepairNoteDelivered();
+            allNotes.push(
+              [
+                '[external-consumer-contract-audit] Before wrapping up repair verification, check direct external-caller top-level return shapes across sibling entry points:',
+                ...repairConsumerBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('boundary-purity-audit')) {
+          const repairPurityBullets = boundaryPurity.peekRepairBullets(
+            analyzeBoundaryPurityAndStdoutContract({
+              cwd: sessionCwd,
+              baseRef,
+              beforeLazyImports: boundaryPurity.getPreReviewLazyImports(),
+              specText: resolveAttachedSpecText(),
+            }),
+          );
+          if (repairPurityBullets.length > 0) {
+            boundaryPurity.markRepairNoteDelivered();
+            allNotes.push(
+              [
+                '[boundary-purity-audit] Before wrapping up repair verification, check CLI stdout and cold-process purity boundaries:',
+                ...repairPurityBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('exception-and-cached-delegate-audit')) {
+          const repairAuditMeta = {
+            revision: evidenceRevision(observations.git),
+            turn,
+            round: reviewRound,
+          };
+          const repairExceptionBullets = exceptionAndCachedDelegate.peekRepairBullets(
+            analyzeExceptionScopeAndCachedDelegate({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+            repairAuditMeta,
+          );
+          if (repairExceptionBullets.length > 0) {
+            exceptionAndCachedDelegate.markRepairNoteDelivered(repairAuditMeta);
+            allNotes.push(
+              [
+                '[exception-and-cached-delegate-audit] Before wrapping up repair verification, check diagnostic exception scope and cached-delegate parity:',
+                ...repairExceptionBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (reviewRound > 0 && guardOn('recursion-cutoff-audit')) {
+          const repairBullets = recursionCutoff.peekRepairInflationBullets(
+            analyzeRecursionCutoffAndSymbolicStop({
+              cwd: sessionCwd,
+              baseRef,
+              beforeGuards: recursionCutoff.getPreReviewGuards(),
+              includeRemovedBaselineAsBefore: true,
+            }),
+          );
+          if (repairBullets.length > 0) {
+            recursionCutoff.markRepairInflationNoteDelivered();
+            allNotes.push(
+              [
+                '[recursion-cutoff-audit] Before wrapping up repair verification, resolve recursion-cutoff threshold inflation:',
+                ...repairBullets,
+              ].join('\n'),
+            );
+          }
+        }
+        if (guardOn('falsification-contract-audit')) {
+          const bullets = falsificationContract.peekFirstGreenBullets(
+            analyzeFalsificationAndPublicContracts({
+              cwd: sessionCwd,
+              specText: resolveAttachedSpecText(),
+              matrixRows: lastKnownMatrixRows,
+              editedPaths: [...allSessionEditedPaths],
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'falsification-contract-audit',
+              bullets,
+              commit: () => falsificationContract.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (guardOn('representation-consumer-sweep')) {
+          const bullets = representationConsumers.peekFirstGreenBullets(
+            analyzeRepresentationConsumerSweep({
+              cwd: sessionCwd,
+              baseRef,
+              ruledOutPaths: verifiedSiblingPaths(observations.git),
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'representation-consumer-sweep',
+              bullets,
+              commit: () => representationConsumers.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (guardOn('context-variation-falsification')) {
+          const bullets = contextVariation.peekFirstGreenBullets(
+            analyzeContextVariationFalsification({
+              cwd: sessionCwd,
+              baseRef,
+            }),
+          );
+          if (bullets.length > 0) {
+            firstGreenCandidates.push({
+              tag: 'context-variation-falsification',
+              bullets,
+              commit: () => contextVariation.markFirstGreenNoteDelivered(),
+            });
+          }
+        }
+        if (firstGreenCandidates.length > 0) {
+          const chosenBullets = [];
+          const chosenTags = [];
+          for (const cand of firstGreenCandidates) {
+            if (chosenBullets.length >= 2) {
+              cand.skip?.('first_green_slot_budget_reached');
+              continue;
+            }
+            const take = cand.bullets.slice(0, 2 - chosenBullets.length);
+            if (take.length > 0) {
+              cand.commit();
+              chosenTags.push(cand.tag);
+              chosenBullets.push(...take);
+            }
+          }
+          if (chosenBullets.length > 0) {
+            allNotes.push(
+              [
+                `[${chosenTags.join(' + ')}] Before wrapping up verification, address remaining behavioral falsification or consumer coverage:`,
+                ...chosenBullets,
+              ].join('\n'),
+            );
+          }
+        }
+      }
     }
 
     if (guardOn('rothermel-verify') && role === 'build' && currentMode === 'active') {
       if (directEdit) {
-        rothermelEditedSinceCheck.add(pathVal);
         rothermelAllEditedSources.add(pathVal);
-        rothermelVerifiedTests.clear();
-      } else if (tail !== null) {
-        // Shell rewrites have no reliable target path. Compare tracked sources with their last checked contents.
+        recordRothermelEdit(pathVal, sourceChangedSinceCheck(sessionCwd, pathVal, rothermelLastCheckedContent.get(pathVal)));
+        passingSelectionRetention.observeSourcesEdited({
+          cwd: sessionCwd,
+          pathVal,
+          prevContent: tracked?.prevEditContent ?? null,
+          editedPaths: [...rothermelAllEditedSources],
+        });
+      } else if (SHELL_TOOLS.has(toolName) && (checked.command ?? rawCommand)) {
+        for (const bp of extractBashWrittenProductionPaths(sessionCwd, checked.command ?? rawCommand ?? '')) {
+          rothermelAllEditedSources.add(bp);
+        }
+      }
+      if (!directEdit && (tail !== null || SHELL_TOOLS.has(toolName))) {
+        // Shell rewrites (including python/node heredocs) have no single pathVal. Compare tracked sources with their last checked contents.
         for (const rel of rothermelAllEditedSources) {
           if (rothermelEditedSinceCheck.has(rel)) continue;
           if (sourceChangedSinceCheck(sessionCwd, rel, rothermelLastCheckedContent.get(rel))) {
-            rothermelEditedSinceCheck.add(rel);
-            rothermelVerifiedTests.clear();
+            recordRothermelEdit(rel, true);
           }
         }
+        passingSelectionRetention.observeSourcesEdited({
+          cwd: sessionCwd,
+          editedPaths: [...rothermelAllEditedSources],
+        });
       }
-      const verifiedCommand = shellPassed && (tail ?? shellCommand);
-      if (verifiedCommand) {
-        const cls = classifyVerifiedTestsFromCommand(verifiedCommand, sessionCwd);
-        if (cls.isTestRun && !reportsZeroTests(rawText)) {
+      if ((SHELL_TOOLS.has(toolName) || toolName === 'read') && rawText) {
+        const svc = detectUnavailableTestServices(tail ?? shellCommand ?? pathVal ?? '', rawText, sessionCwd);
+        for (const drv of svc.drivers) rothermelUnavailableDrivers.add(drv);
+        for (const st of svc.suites) rothermelUnavailableSuites.add(st);
+      }
+      if (
+        SHELL_TOOLS.has(toolName) &&
+        shellPassed &&
+        !withholdPass &&
+        !observedTestFailure &&
+        !reportsZeroTests(rawText) &&
+        !reportsNoJvmTests(rawLines)
+      ) {
+        const summaryVerifiedPass = Boolean(
+          observations.test_runs?.some((tr) => tr.passed === true) || readTestSummary(rawLines) === true,
+        );
+        passingSelectionRetention.observePassingCommand({
+          cwd: sessionCwd,
+          command: checked.command ?? rawCommand ?? '',
+          outputText: rawText,
+          editedSources: [...rothermelAllEditedSources],
+          summaryVerifiedPass,
+          turn,
+        });
+      }
+      const verifiedCommand = shellPassed && !withholdPass && !observedTestFailure && (tail ?? shellCommand);
+      if (verifiedCommand && !reportsZeroTests(rawText) && !reportsNoJvmTests(rawLines)) {
+        const scope = classifyModuleVerificationScope(verifiedCommand, sessionCwd);
+        if (scope.isFullSuite || scope.unfilteredTestPaths.length || scope.directories.length) {
           for (const rel of rothermelEditedSinceCheck) {
             const snap = readBoundedCheckoutText(sessionCwd, rel);
             if (snap != null) rothermelLastCheckedContent.set(rel, snap);
           }
           rothermelEditedSinceCheck.clear();
-          for (const tool of cls.fullSuites ?? []) {
-            rothermelVerifiedTests.add(tool === 'pytest' || tool === 'unittest' ? '__PYTHON_FULL__' : '__FULL__');
+          for (const tool of scope.fullSuites) {
+            if (tool === 'pytest' || tool === 'unittest') rothermelVerifiedTests.add('__PYTHON_FULL__');
+            else if (!['go', 'cargo', 'mix'].includes(tool)) rothermelVerifiedTests.add('__FULL__');
           }
-          for (const tp of cls.testPaths) rothermelVerifiedTests.add(tp);
+          for (const dir of scope.directories) rothermelVerifiedTests.add(dir);
+          for (const file of scope.unfilteredTestPaths) {
+            rothermelVerifiedTests.add(file);
+            rothermelEverVerifiedTests.add(file);
+          }
+          for (const file of rothermelPendingModules) {
+            if (moduleCoveredByVerification(file, rothermelVerifiedTests)) {
+              rothermelPendingModules.delete(file);
+              rothermelNarrowedAfterPassModules.delete(file);
+            }
+          }
+        }
+        const newlyNarrowed = [];
+        for (const file of scope.filteredTargetPaths) {
+          if (!rothermelPendingModules.has(file)) continue;
+          rothermelNarrowedAfterPassModules.add(file);
+          if (!rothermelNarrowedWarnedModules.has(file)) {
+            rothermelNarrowedWarnedModules.add(file);
+            newlyNarrowed.push(file);
+          }
+        }
+        if (newlyNarrowed.length > 0) {
+          allNotes.push(
+            `[rothermel-verify] Narrowed test scope warning: ${newlyNarrowed.map((p) => `\`${p}\``).join(', ')} previously passed as a full module, and this command ran only a filtered subset after new source edits. Re-run ${newlyNarrowed.join(' ')} without selector filters before finishing so excluded baseline tests in that module are not regressed.`,
+          );
         }
       }
     }
@@ -2076,18 +3176,25 @@ export function createPiHookController({
   }
 
   // A file and line tell the builder where to look, but leave it guessing what to fix.
-  // Ask once in the same review. A second incomplete verdict still goes to the builder.
+  // Ask once in the same review. Validate the effective normalized finding list (`listFindings`)
+  // so a 0-finding `needs-fix` with a placeholder or blank summary cannot bypass clarification.
   function findingDetailRequest(result) {
-    if (askedForFindingDetails || role !== 'review' || !startMetadata.review_depth) return '';
+    if (askedForFindingDetails || role !== 'review' || !startMetadata.review_depth || !result) return '';
+    const rawFindings = Array.isArray(result.findings) ? result.findings : [];
+    if (rawFindings.length === 0) {
+      if (effectiveReviewVerdict(result.verdict, rawFindings) === 'needs-fix' && hasOnlyVacuousEffectiveBlockers(result)) {
+        return 'Your needs-fix verdict has no concrete findings and only a placeholder or empty summary. Describe the specific defect in findings (with file, line, and what goes wrong), or submit verdict "pass" if no defect exists. If you used modulator_complete_review, call it again with the complete verdict.';
+      }
+      return '';
+    }
     const missing = [];
-    for (const [index, finding] of (result?.findings ?? []).entries()) {
-      if (finding.severity === 'blocking' && finding.summary === `Finding ${index + 1}` &&
-          !finding.evidence && !finding.harm && !finding.correction && !finding.detail) {
+    for (const [index, finding] of rawFindings.entries()) {
+      if (finding.severity === 'blocking' && isVacuousBlockingFinding(finding, index)) {
         missing.push(index + 1);
       }
     }
     if (!missing.length) return '';
-    return `Explain what goes wrong in blocking ${missing.length === 1 ? 'finding' : 'findings'} ${missing.join(', ')}. Include a title or summary for each. If you used modulator_complete_review, call it again with the complete verdict.`;
+    return `Explain what goes wrong in blocking ${missing.length === 1 ? 'finding' : 'findings'} ${missing.join(', ')}. Replace any placeholder title with a concrete defect summary and explanation. If you used modulator_complete_review, call it again with the complete verdict.`;
   }
 
   async function onFinishAttempt(event = {}, ctx = {}) {
@@ -2191,25 +3298,71 @@ export function createPiHookController({
     // Review selection consumes the session's allowance. Defer it for this
     // attempt only, while still evaluating the ordinary finish gates first.
     let rothermelReason;
+    let rothermelIsRepairScopeHold = false;
+    let selectionRetentionHold = null;
+    const hasPendingSelectionRetention =
+      guardOn('rothermel-verify') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict' &&
+      passingSelectionRetention.hasPendingHoldCandidate({
+        cwd: sessionCwd,
+        summary: event.summary,
+        notes: event.notes,
+      });
+    const canCheckRothermel =
+      rothermelRefusals < 1 ||
+      (reviewRound > 0 &&
+        rothermelRepairScopeRefusals < 1 &&
+        rothermelPendingModules.size > 0) ||
+      hasPendingSelectionRetention;
     if (
       guardOn('rothermel-verify') &&
       role === 'build' &&
       currentMode === 'active' &&
       finishKind !== 'review_verdict' &&
-      rothermelRefusals < 1
+      canCheckRothermel
     ) {
-      rothermelReason = evaluateRothermelVerifyGate({
+      const gateEval = explainRothermelVerifyGate({
         cwd: sessionCwd,
         editedSinceCheck: rothermelEditedSinceCheck,
         lastCheckedContent: rothermelLastCheckedContent,
         allEditedSources: rothermelAllEditedSources,
         verifiedTestFiles: rothermelVerifiedTests,
+        previouslyPassedTestFiles: rothermelEverVerifiedTests,
+        unfilteredPassedTestFiles: rothermelPendingModules,
+        narrowedModules: rothermelNarrowedAfterPassModules,
+        priorHoldContent: rothermelPriorHoldContent,
+        unavailableDrivers: rothermelUnavailableDrivers,
+        unavailableSuites: rothermelUnavailableSuites,
+        searchHitPaths: rothermelSearchHitTests,
       });
+      rothermelIsRepairScopeHold = reviewRound > 0 && gateEval.invalidatedPriorModules.length > 0;
+      const baseRothermelReason =
+        rothermelRefusals < 1 || rothermelIsRepairScopeHold ? gateEval.reason : null;
+      selectionRetentionHold = passingSelectionRetention.evaluateFinishHold({
+        cwd: sessionCwd,
+        summary: event.summary,
+        notes: event.notes,
+      });
+      if (baseRothermelReason && selectionRetentionHold?.reason) {
+        rothermelReason = [
+          baseRothermelReason,
+          selectionRetentionHold.reason.replace(/^\[Rothermel post-edit verification\]\n/, ''),
+        ].join('\n');
+      } else {
+        rothermelReason = baseRothermelReason ?? selectionRetentionHold?.reason ?? null;
+      }
     }
     let lateSpecRecallReason;
+    const closeoutSpecRecallRuleId = guardOn('late-spec-recall')
+      ? 'late-spec-recall'
+      : guardOn('sprinter-closeout-spec-recall') && turn >= 18
+        ? 'sprinter-closeout-spec-recall'
+        : null;
     if (
       !rothermelReason &&
-      guardOn('late-spec-recall') &&
+      closeoutSpecRecallRuleId &&
       role === 'build' &&
       currentMode === 'active' &&
       finishKind !== 'review_verdict'
@@ -2229,27 +3382,327 @@ export function createPiHookController({
           })
         : [];
 
+    if (Array.isArray(event.matrix_rows) && event.matrix_rows.length > 0) {
+      lastKnownMatrixRows = event.matrix_rows;
+    }
+    const preFinishGitObs =
+      role === 'build' && currentMode === 'active' && finishKind !== 'review_verdict' && sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() })
+        : null;
+    const preFinishGit = preFinishGitObs?.git ?? null;
+
+    let oversizedChangeHoldReason = null;
+    let oversizedHoldKey = null;
+    if (
+      !rothermelReason &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict' &&
+      adapter.getAllowReviewCalls() &&
+      (preFinishGitObs?.oversizedChanges?.length > 0 ||
+        (preFinishGitObs?.missing === 'git_diff_incomplete' &&
+          preFinishGitObs?.incompleteDetail?.includes('exceeds the')))
+    ) {
+      const items = preFinishGitObs.oversizedChanges ?? [];
+      oversizedHoldKey = [
+        evidenceRevision(preFinishGit) ?? preFinishGit?.head_sha ?? 'dirty',
+        ...items.map((x) => `${x.path}:${x.kind}:${x.bytes}`),
+        preFinishGitObs.incompleteDetail ?? '',
+      ].join('|');
+      if (!oversizedChangeHoldKeys.has(oversizedHoldKey)) {
+        const lines = [];
+        const reported = new Set();
+        for (const item of items) {
+          const path = JSON.stringify(item.path);
+          const limit = formatObservationBytes(item.limitBytes);
+          if (!reported.has(item.scope) && item.scope !== 'untracked') {
+            const source = item.scope === 'patch' ? 'Tracked patch' : 'Combined file size';
+            lines.push(`${source} (${formatObservationBytes(item.totalBytes)}) exceeds the ${limit} buffer.`);
+            reported.add(item.scope);
+          }
+          const type = item.kind.startsWith('untracked') ? 'untracked' : 'tracked';
+          const size = item.bytes == null ? '' : ` ${formatObservationBytes(item.bytes)}`;
+          const threshold = item.scope === 'untracked' ? ` (review threshold ${limit})` : '';
+          lines.push(`- ${path} (${type}${item.isBinary ? ' binary' : ''})${size}${threshold}`);
+          if (item.kind === 'line_ending_churn') {
+            lines.push(`  Possible ${item.eolTransition} conversion. Ignoring trailing whitespace reduces ${item.rawChangedLines} changed lines to ${item.contentChangedLines}. Restore the original line endings if unintended, preserving edits.`);
+          }
+        }
+        if (preFinishGitObs.incompleteDetail) lines.push(`${preFinishGitObs.incompleteDetail}.`);
+        oversizedChangeHoldReason = [
+          '[oversized-diff-check] Check large changes before review.',
+          ...lines,
+          'Preserve existing files and intended edits. Clean up only unintended outputs you generated during this build. Re-run affected checks after source changes.',
+          preFinishGitObs.missing
+            ? 'Git could not capture the complete change. Resolve the reported limit or missing data before retrying for self-review.'
+            : 'Retry completion after cleanup, or retry unchanged if the large change is intentional.',
+        ].join('\n');
+      }
+    }
+
+    const siblingRevision = evidenceRevision(preFinishGit);
+    if (Array.isArray(event.ruled_out_siblings) && event.ruled_out_siblings.length > 0) {
+      siblingSearch.recordRuledOutSiblings(sessionCwd, event.ruled_out_siblings, {
+        reasonText: [event.notes, event.summary].filter(Boolean).join('\n'),
+        fromGeneralNotes: true,
+        revision: siblingRevision,
+      });
+    }
+
+    let verificationIntegrityReason, viSnapshot;
+    if (
+      !rothermelReason &&
+      (guardOn('verification-integrity') || guardOn('repetitive-new-test-breadth')) &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      viSnapshot = verificationIntegrity.evaluate({
+        cwd: sessionCwd,
+        editedPaths: [...allSessionEditedPaths],
+        changedFiles: preFinishGit?.changed_files ?? [],
+      });
+      if (guardOn('verification-integrity')) {
+        verificationIntegrityReason = verificationIntegrity.peekIntegrityFinishHold(viSnapshot);
+      }
+    }
+
     let contradictoryEvidenceReason, ceSnapshot;
     if (
       !rothermelReason &&
+      !verificationIntegrityReason &&
       !lateSpecRecallReason &&
       guardOn('contradictory-evidence-ledger') &&
       role === 'build' &&
       currentMode === 'active' &&
       finishKind !== 'review_verdict'
     ) {
-      const preFinishGit = captureGitObservation(sessionCwd, {
-        disabledRules: roleDisabledRules(),
-      }).git;
+      const rawRecs = Array.isArray(event.reconciled_baseline_tests) ? event.reconciled_baseline_tests : [];
+      const reqSources = [
+        resolveAttachedSpecText(),
+        ...(Array.isArray(event.requirements)
+          ? event.requirements
+          : event.requirements
+            ? [event.requirements]
+            : []),
+      ].filter(Boolean);
+      const verifiedRecs = rawRecs
+        .filter((rec) => {
+          if (!rec || typeof rec.test_file !== 'string' || !rec.test_file.trim()) return false;
+          // Baseline edits require the entire clause, unlike a review rebuttal
+          // which may include a quoted fragment within a longer explanation.
+          const quote = typeof rec.spec_quote === 'string' ? rec.spec_quote.trim() : '';
+          return (
+            quote.length >= 8 &&
+            /[\p{L}\p{N}]/u.test(quote) &&
+            reqSources.some((source) => typeof source === 'string' && source.includes(quote))
+          );
+        })
+        .map((rec) => ({
+          ...rec,
+          ...(typeof rec.before_after === 'string' && rec.before_after.trim()
+            ? { before_after: rec.before_after.trim().slice(0, 400) }
+            : {}),
+        }));
       ceSnapshot = contradictoryEvidence.evaluate({
         cwd: sessionCwd,
         baseRef: buildStart?.head || 'HEAD',
         currentRevision: evidenceRevision(preFinishGit),
-        reconciledTestFiles: event.reconciled_baseline_tests ?? [],
+        reconciledTestFiles: verifiedRecs,
         retiredChecks: retiredTestChecks,
       });
+      const digests = new Map(ceSnapshot.modifiedHeadTests.map(edit => [edit.path, edit.diffDigest]));
+      latestFinishBaselineRecs = verifiedRecs
+        .filter(rec => digests.has(rec.test_file))
+        .map(rec => ({ ...rec, diffDigest: rec.diffDigest ?? digests.get(rec.test_file) }));
       contradictoryEvidenceReason = contradictoryEvidence.evaluateFinishHold(ceSnapshot, { preview: true });
     }
+
+    let workbenchSoftFailureReason;
+    if (
+      !rothermelReason &&
+      !verificationIntegrityReason &&
+      !lateSpecRecallReason &&
+      !contradictoryEvidenceReason &&
+      guardOn('workbench-soft-failure-guard') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      workbenchSoftFailureReason = workbenchSoftFailure.peekFinishHold();
+    }
+
+    let expectedOutputFormatHold;
+    if (
+      !rothermelReason &&
+      !verificationIntegrityReason &&
+      !lateSpecRecallReason &&
+      !contradictoryEvidenceReason &&
+      !workbenchSoftFailureReason &&
+      guardOn('expected-output-format-validity') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      const eofSnap = analyzeExpectedOutputFormat({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      expectedOutputFormatHold = expectedOutputFormat.peekFinishHold(eofSnap, {
+        hasPassingTestSinceLastEdit: passedRepositoryTestSinceEdit,
+      });
+    }
+
+    let plannedModeScopeReason;
+    if (
+      !rothermelReason &&
+      !verificationIntegrityReason &&
+      !lateSpecRecallReason &&
+      !contradictoryEvidenceReason &&
+      !workbenchSoftFailureReason &&
+      !expectedOutputFormatHold &&
+      !modeScopeHoldDelivered &&
+      hasEditedFile &&
+      (guardOn('reconstructed-verification-evidence') || guardOn('immutable-obligation-ledger')) &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      const modeLedger = reconstructVerificationLedger({
+        initialMatrixRows: lastKnownMatrixRows,
+        currentMatrixRows: lastKnownMatrixRows,
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        workbenchDir: getWorkbenchDir(),
+        passingCommands: [...observedPassingCommands],
+        passingCommandsSinceLastEdit: [...observedPassingCommandsSinceLastEdit],
+        editedPaths: [...allSessionEditedPaths],
+        specText: resolveAttachedSpecText(),
+      });
+      if (modeLedger.unsatisfiedModeScopeObligations?.length > 0) {
+        plannedModeScopeReason = formatPlannedModeScopeGapHold(modeLedger.unsatisfiedModeScopeObligations);
+      }
+    }
+
+    let probeRatchetReason, prSnapshot;
+    if (
+      !rothermelReason &&
+      !verificationIntegrityReason &&
+      !lateSpecRecallReason &&
+      !contradictoryEvidenceReason &&
+      !workbenchSoftFailureReason &&
+      !expectedOutputFormatHold &&
+      !plannedModeScopeReason &&
+      (guardOn('pre-review-probe-ratchet') || guardOn('probe-drift-review-audit')) &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict' &&
+      (reviewRound > 0 || probeRatchet.hasSnapshot())
+    ) {
+      prSnapshot = probeRatchet.evaluate({
+        cwd: sessionCwd,
+        workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+        reconciledProbes: event.reconciled_probes ?? [],
+      });
+      if (reviewRound > 0 && guardOn('pre-review-probe-ratchet')) {
+        probeRatchetReason = probeRatchet.peekFinishHold(prSnapshot, {
+          rejectionHelp: effectiveRejectionHelp(),
+          fixHelp: effectiveFixHelp(),
+        });
+      }
+    }
+
+    let siblingSearchReason, discoveredPathReason, breadthHoldReason, falsificationHoldReason, interactionHoldReason;
+    if (
+      !rothermelReason &&
+      !verificationIntegrityReason &&
+      !lateSpecRecallReason &&
+      !contradictoryEvidenceReason &&
+      !workbenchSoftFailureReason &&
+      !expectedOutputFormatHold &&
+      !plannedModeScopeReason &&
+      !probeRatchetReason &&
+      !preReviewHoldDelivered &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict'
+    ) {
+      let ssSnap = null;
+      if (guardOn('sibling-search-tracker')) {
+        ssSnap = siblingSearch.evaluate({
+          cwd: sessionCwd,
+          editedPaths: [...allSessionEditedPaths],
+          changedFiles: preFinishGit?.changed_files ?? [],
+          revision: siblingRevision,
+        });
+        siblingSearchReason = siblingSearch.peekFinishHold(ssSnap);
+      }
+      if (guardOn('discovered-path-radar')) {
+        const dpSnap = discoveredPathRadar.evaluate({
+          cwd: sessionCwd,
+          editedPaths: [
+            ...allSessionEditedPaths,
+            ...(preFinishGit?.changed_files ?? []),
+            ...(preFinishGit?.untracked_files ?? []),
+          ],
+          ruledOutPaths: event.ruled_out_siblings ?? [],
+        });
+        // Avoid duplicate holds if sibling-search-tracker already covers every unverified file in dpSnap
+        const ssFiles = new Set(
+          (ssSnap?.unresolvedClusters ?? []).flatMap((c) => c.unaddressedSiblings.map((s) => s.path)),
+        );
+        const hasDistinctRadarTarget = dpSnap.unverifiedTargets.some((t) =>
+          t.files.some((f) => !ssFiles.has(f)),
+        );
+        if (hasDistinctRadarTarget || !siblingSearchReason) {
+          discoveredPathReason = discoveredPathRadar.peekFinishHold(dpSnap);
+        }
+      }
+      if (guardOn('repetitive-new-test-breadth') && viSnapshot) {
+        breadthHoldReason = verificationIntegrity.peekBreadthFinishHold(viSnapshot);
+      }
+      if (guardOn('falsification-contract-gate')) {
+        const fcSnap = analyzeFalsificationAndPublicContracts({
+          cwd: sessionCwd,
+          specText: resolveAttachedSpecText(),
+          matrixRows: lastKnownMatrixRows,
+          editedPaths: [...allSessionEditedPaths],
+          changedFiles: preFinishGit?.changed_files ?? [],
+          untrackedFiles: preFinishGit?.untracked_files ?? [],
+          baseRef: buildStart?.head || 'HEAD',
+        });
+        falsificationHoldReason = falsificationContract.peekFinishHold(fcSnap);
+      }
+      if (guardOn('requirement-interaction-gate') && lastKnownMatrixRows.length >= 3) {
+        const icSnap = analyzeRequirementInteractions({
+          cwd: sessionCwd,
+          matrixRows: lastKnownMatrixRows,
+          editedPaths: [...allSessionEditedPaths],
+          changedFiles: preFinishGit?.changed_files ?? [],
+          untrackedFiles: preFinishGit?.untracked_files ?? [],
+        });
+        interactionHoldReason = interactionCoverage.peekFinishHold(icSnap);
+      }
+    }
+    const consolidatedPreReviewParts = [
+      siblingSearchReason && { id: 'sibling-search-tracker', text: siblingSearchReason, mark: () => siblingSearch.markFinishHoldDelivered() },
+      discoveredPathReason && { id: 'discovered-path-radar', text: discoveredPathReason, mark: () => discoveredPathRadar.markFinishHoldDelivered() },
+      breadthHoldReason && { id: 'repetitive-new-test-breadth', text: breadthHoldReason, mark: () => verificationIntegrity.markBreadthFinishHoldDelivered() },
+      falsificationHoldReason && { id: 'falsification-contract-gate', text: falsificationHoldReason, mark: () => falsificationContract.markFinishHoldDelivered() },
+      interactionHoldReason && { id: 'requirement-interaction-gate', text: interactionHoldReason, mark: () => interactionCoverage.markFinishHoldDelivered() },
+    ].filter(Boolean);
+    const hasPreReviewHold = Boolean(
+      rothermelReason ||
+      oversizedChangeHoldReason ||
+      verificationIntegrityReason ||
+      lateSpecRecallReason ||
+      contradictoryEvidenceReason ||
+      workbenchSoftFailureReason ||
+      expectedOutputFormatHold ||
+      plannedModeScopeReason ||
+      probeRatchetReason ||
+      consolidatedPreReviewParts.length > 0,
+    );
 
     // Witnesses come from another model and from running code, so a review by the build's own model adds little.
     const witnessReplacesReview = Boolean(witness?.replacesReview) && allowsExtraChecks();
@@ -2264,7 +3717,7 @@ export function createPiHookController({
       diffReads,
       extraFacts: {
         ...(event.review_brief ? { review_brief: event.review_brief } : {}),
-        ...(!adapter.getAllowReviewCalls() || witnessReplacesReview || rothermelReason || lateSpecRecallReason || contradictoryEvidenceReason ? { reviews_disabled: true } : {}),
+        ...(!adapter.getAllowReviewCalls() || witnessReplacesReview || hasPreReviewHold ? { reviews_disabled: true } : {}),
         ...(retiredTestChecks.length > 0 ? { retired_test_checks: retiredTestChecks } : {}),
         session_folder: sessionFolder(),
         ...shellFact(),
@@ -2320,8 +3773,43 @@ export function createPiHookController({
           : { review_limit_reached: true }),
       };
     }
-    if (sameFailedReview || answer?.refused) {
+    const restoresRejectedRevision = Boolean(
+      openReview && activeRevision !== undefined && repairedReviews.has(activeRevision),
+    );
+    if (sameFailedReview || answer?.refused || restoresRejectedRevision) {
       observations.facts = { ...(observations.facts ?? {}), reviews_disabled: true };
+    }
+
+    let f0Candidate = null;
+    if (
+      role === 'build' &&
+      reviewRound === 0 &&
+      !hasPreReviewHold &&
+      f0LifecycleSnapshot === null &&
+      finishKind !== 'review_verdict'
+    ) {
+      const f0Acct = adapter.getSessionAccounting(sessionId);
+      const f0Ic =
+        lastKnownMatrixRows.length >= 2
+          ? analyzeRequirementInteractions({
+              cwd: sessionCwd,
+              matrixRows: lastKnownMatrixRows,
+              editedPaths: [...allSessionEditedPaths],
+              changedFiles: git?.changed_files ?? [],
+              untrackedFiles: git?.untracked_files ?? [],
+            })
+          : null;
+      f0Candidate = {
+        revision: activeRevision ?? evidenceRevision(git) ?? null,
+        turn,
+        elapsedMs: elapsedMs(),
+        spendUsd: Number(((f0Acct?.spentUsd ?? 0) + (pendingUsage.spend_usd ?? 0)).toFixed(6)),
+        changedFilesCount: (git?.changed_files ?? []).length,
+        untrackedFilesCount: (git?.untracked_files ?? []).length,
+        passingCommandsCount: observedPassingCommands.size,
+        jointTestCount: f0Ic?.jointTestCount ?? 0,
+        multiStepLifecycleTestCount: f0Ic?.multiStepLifecycleTestCount ?? 0,
+      };
     }
 
     const attemptEvent = recordAndValidateEvent({
@@ -2345,11 +3833,28 @@ export function createPiHookController({
     });
 
     const attemptSession = sessionId;
+    const uncitedChangedFiles =
+      role === 'build' && reviewRound >= 1
+        ? [...new Set([...(observations.git?.changed_files ?? []), ...(observations.git?.untracked_files ?? [])])]
+            .map((p) => String(p ?? '').trim().replaceAll('\\', '/').replace(/^\.\//, ''))
+            .filter((p) => p && !isBaselineTestFilePath(p) && !citedReviewPaths.has(p))
+            .sort()
+        : [];
+    const currentRoundPriorFindings =
+      answer?.reportedFixes?.length && !answer?.refused
+        ? priorRepairFindings(pendingReview.result, answer.reportedFixes).map((item) => ({
+            ...item,
+            round: reviewRound,
+          }))
+        : [];
     const deliveryCtx = adapter.createDeliveryContext({
       signal: event.signal ?? ctx.signal ?? null,
       finishEnds: event.finish_ends === true,
       hasRepairs,
-      priorReviewFindings: answer?.reportedFixes?.length ? priorRepairFindings(pendingReview.result, answer.reportedFixes) : [],
+      priorReviewRounds: reviewRound,
+      priorReviewFindings: currentRoundPriorFindings,
+      acceptedRepairInvariants: [...acceptedRepairInvariants, ...currentRoundPriorFindings],
+      uncitedChangedFiles,
       disabledRules: roleDisabledRules(),
     });
     const { decision, outcomes } = await evaluateAndDeliver(attemptEvent, deliveryCtx);
@@ -2371,6 +3876,51 @@ export function createPiHookController({
         decision,
         outcomes,
       };
+    }
+
+    function withUnresolvedAdapterGaps(baseDecision) {
+      if (role !== 'build' || !baseDecision) return baseDecision;
+      const extra = [];
+      const existingIds = new Set((baseDecision.remaining_gaps ?? []).map((g) => g?.rule_id));
+      if (probeRatchet.hasUnauditedMutations(prSnapshot) && !existingIds.has('pre-review-probe-ratchet')) {
+        extra.push({
+          rule_id: 'pre-review-probe-ratchet',
+          obligation_id: null,
+          reason: 'retry_limit_exhausted',
+          message: 'Changes to pre-review test or probe assertions during repair still need to be checked against the specification.',
+          blocks_review: null,
+        });
+      }
+      if (
+        guardOn('verification-integrity') &&
+        viSnapshot?.hasIntegrityViolation &&
+        !existingIds.has('verification-integrity')
+      ) {
+        extra.push({
+          rule_id: 'verification-integrity',
+          obligation_id: null,
+          reason: 'retry_limit_exhausted',
+          message: 'Verification checks performed under temporary dependency substitutions, environment overrides, or snapshot-overwrite flags were not cleanly re-verified.',
+          blocks_review: null,
+        });
+      }
+      if (
+        guardOn('contradictory-evidence-ledger') &&
+        ((ceSnapshot?.unreconciledHeadTestEdits?.length ?? 0) > 0 ||
+          (ceSnapshot?.byDisposition?.evaded_by_selector_narrowing ?? []).some((e) => e.narrowerGreenFollowed)) &&
+        !existingIds.has('contradictory-evidence-ledger')
+      ) {
+        extra.push({
+          rule_id: 'contradictory-evidence-ledger',
+          obligation_id: null,
+          reason: 'retry_limit_exhausted',
+          message: 'Unreconciled baseline HEAD test expectation edits or selector-narrowed test evasions remain.',
+          blocks_review: null,
+        });
+      }
+      return extra.length > 0
+        ? { ...baseDecision, remaining_gaps: [...(baseDecision.remaining_gaps ?? []), ...extra] }
+        : baseDecision;
     }
 
     const detailRequest = !event.finish_ends && findingDetailRequest(event.review_result);
@@ -2407,13 +3957,81 @@ export function createPiHookController({
     }
 
     if (rothermelReason) {
+      if (rothermelIsRepairScopeHold) rothermelRepairScopeRefusals += 1;
+      if (selectionRetentionHold?.holdSignature) {
+        passingSelectionRetention.markHoldDelivered(selectionRetentionHold.holdSignature);
+      }
       rothermelRefusals += 1;
-      return { accepted: false, refused: true, hold: 'verify', reason: rothermelReason, decision, outcomes };
+      for (const rel of rothermelAllEditedSources) {
+        const snap = readBoundedCheckoutText(sessionCwd, rel);
+        if (snap != null) rothermelPriorHoldContent.set(rel, snap);
+      }
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'verify',
+        reason: rothermelReason,
+        ruleIds: ['rothermel-verify'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (verificationIntegrityReason) {
+      verificationIntegrity.markIntegrityFinishHoldDelivered();
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'verification_integrity',
+        reason: verificationIntegrityReason,
+        ruleIds: ['verification-integrity'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (oversizedChangeHoldReason) {
+      if (oversizedHoldKey) oversizedChangeHoldKeys.add(oversizedHoldKey);
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'oversized_change',
+        reason: oversizedChangeHoldReason,
+        ruleIds: ['diff-hygiene'],
+        decision,
+        outcomes,
+      };
     }
 
     if (lateSpecRecallReason) {
+      if (
+        reviewRound === 0 &&
+        (guardOn('pre-review-probe-ratchet') || guardOn('probe-drift-review-audit'))
+      ) {
+        probeRatchet.snapshotBeforeLateEdit({
+          cwd: sessionCwd,
+          workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+          editedPaths: [...allSessionEditedPaths],
+          changedFiles: observations.git?.changed_files ?? [],
+          untrackedFiles: observations.git?.untracked_files ?? [],
+        });
+      }
+      if (reviewRound === 0 && guardOn('post-f0-preservation-audit')) {
+        postF0Preservation.snapshotBaseline({
+          cwd: sessionCwd,
+          baseRef: buildStart?.head || 'HEAD',
+        });
+      }
       lateSpecRecall.markFinishHoldDelivered();
-      return { accepted: false, refused: true, hold: 'spec_recall', reason: lateSpecRecallReason, decision, outcomes };
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'spec_recall',
+        reason: lateSpecRecallReason,
+        ruleIds: [closeoutSpecRecallRuleId ?? 'late-spec-recall'],
+        decision,
+        outcomes,
+      };
     }
 
     if (contradictoryEvidenceReason) {
@@ -2424,6 +4042,77 @@ export function createPiHookController({
         hold: 'contradictory_evidence',
         reason: contradictoryEvidenceReason,
         ruleIds: ['contradictory-evidence-ledger'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (workbenchSoftFailureReason) {
+      workbenchSoftFailure.markFinishHoldDelivered();
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'workbench_soft_failure',
+        reason: workbenchSoftFailureReason,
+        ruleIds: ['workbench-soft-failure-guard'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (expectedOutputFormatHold) {
+      expectedOutputFormat.markFinishHoldDelivered(expectedOutputFormatHold.kind);
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'expected_output_format',
+        reason: expectedOutputFormatHold.reason,
+        ruleIds: ['expected-output-format-validity'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (plannedModeScopeReason) {
+      modeScopeHoldDelivered = true;
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'planned_mode_scope',
+        reason: plannedModeScopeReason,
+        ruleIds: [
+          guardOn('reconstructed-verification-evidence')
+            ? 'reconstructed-verification-evidence'
+            : 'immutable-obligation-ledger',
+        ],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (probeRatchetReason) {
+      probeRatchet.markFinishHoldDelivered();
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'probe_ratchet',
+        reason: probeRatchetReason,
+        ruleIds: ['pre-review-probe-ratchet'],
+        decision,
+        outcomes,
+      };
+    }
+
+    if (consolidatedPreReviewParts.length > 0) {
+      preReviewHoldDelivered = true;
+      const deliveredParts = consolidatedPreReviewParts.slice(0, 2);
+      for (const part of deliveredParts) part.mark();
+      return {
+        accepted: false,
+        refused: true,
+        hold: deliveredParts[0].id,
+        reason: deliveredParts.map((p) => p.text).join('\n\n'),
+        ruleIds: deliveredParts.map((p) => p.id),
         decision,
         outcomes,
       };
@@ -2451,6 +4140,37 @@ export function createPiHookController({
       }
     }
 
+    // A refused preview can be retried with a different revision.
+    if (f0Candidate) {
+      f0LifecycleSnapshot = f0Candidate;
+      // A passing review can still send the builder back for edits after an extra check.
+      if (guardOn('post-f0-preservation-audit')) {
+        postF0Preservation.snapshotBaseline({
+          cwd: sessionCwd,
+          baseRef: buildStart?.head || 'HEAD',
+        });
+      }
+    }
+    if (answer && !answer.refused) {
+      recordAcceptedRepairInvariants(currentRoundPriorFindings);
+      const lastRoundEntry = reviewRoundTelemetry.at(-1);
+      if (lastRoundEntry && lastRoundEntry.postRepairRevision === undefined) {
+        const prSnapAfterRepair = probeRatchet.evaluate({
+          cwd: sessionCwd,
+          workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+        });
+        const reproStats = repairReproGate.getCurrentRoundStats();
+        lastRoundEntry.postRepairRevision = activeRevision ?? null;
+        lastRoundEntry.changedSinceReview = Boolean(answer.changedSinceReview);
+        lastRoundEntry.findingsFixedCount = answer.reportedFixes?.length ?? 0;
+        lastRoundEntry.findingsRejectedCount = answer.rejectedFindings?.length ?? 0;
+        lastRoundEntry.prodEditReproducedFirst = reproStats.firstProdEditWasReproduced;
+        lastRoundEntry.reproBlocksDelivered = reproStats.blocksDelivered;
+        lastRoundEntry.preReviewProbesMutatedCount = prSnapAfterRepair.mutatedProbes.length;
+      }
+      repairReproGate.endRepairRound();
+    }
+
     const reviewAnswer = answer ?? heldAnswer;
     if (deliveryCtx.reviewOutcome) {
       const reviewOut = deliveryCtx.reviewOutcome;
@@ -2459,7 +4179,18 @@ export function createPiHookController({
       lastReviewFailureRevision = reviewOut.ok ? null : activeRevision ?? null;
       if (reviewOut.review_result) {
         reviewRound += 1;
-        const rr = reviewOut.review_result;
+        let rr = reviewOut.review_result;
+        if (rr.verdict === 'needs-fix' && hasOnlyVacuousEffectiveBlockers(rr)) {
+          const vacuousReason = 'Incomplete review verdict: blocking finding lacked a defect description';
+          rr = {
+            ...rr,
+            verdict: 'failed',
+            findings: [],
+            error: vacuousReason,
+          };
+          lastReviewFailure = vacuousReason;
+          lastReviewFailureRevision = activeRevision ?? null;
+        }
         const isTerminalVerdict = rr.verdict === 'pass' || rr.verdict === 'needs-fix';
         if (isTerminalVerdict) repairedReviews.delete(activeRevision);
 
@@ -2493,7 +4224,20 @@ export function createPiHookController({
         const verdictCtx = adapter.createDeliveryContext();
         const { decision: verdictDecision } = await evaluateAndDeliver(reviewEvent, verdictCtx);
 
+        if (isTerminalVerdict && reviewOut.ok && !verdictCtx.finishRefusal) {
+          probeRatchet.recordAudit(prSnapshot);
+        }
+
         if (!verdictCtx.finishRefusal && !reviewOut.needsRepair && rr.verdict === 'pass') {
+          const verdictRevision = currentChange(observations.git) ?? activeRevision ?? null;
+          reviewRoundTelemetry.push({
+            round: reviewRound,
+            verdict: 'pass',
+            blockingCount: 0,
+            totalFindings: listFindings(rr).length,
+            preReviewRevision: activeRevision ?? null,
+            verdictRevision,
+          });
           const rejected = reviewAnswer?.rejectedFindings?.length;
           const held = (rejected ? null : await takeSecondLook(event, ctx, decision, observations.git)) ??
             await takeWitnesses(event, ctx, decision, observations.git) ??
@@ -2510,15 +4254,71 @@ export function createPiHookController({
             reviewResult: rr,
             ...(lastVerifierOutcome ? { verifierOutcome: lastVerifierOutcome } : {}),
             ...reviewAnswer,
-            decision,
+            decision: withUnresolvedAdapterGaps(decision),
             outcomes,
           };
         }
 
         if (rr.verdict === 'needs-fix') {
           heldAnswer = null;
+          rothermelRefusals = 0;
           if (passedRevision === activeRevision) passedRevision = null;
           openReview = unanswered(rr, currentChange(observations.git));
+          const allFindings = listFindings(rr);
+          for (const f of allFindings) {
+            const fp = typeof f?.path === 'string' ? f.path.trim().replaceAll('\\', '/').replace(/^\.\//, '') : '';
+            if (fp) citedReviewPaths.add(fp);
+          }
+          const verdictRevision = currentChange(observations.git) ?? activeRevision ?? null;
+          reviewRoundTelemetry.push({
+            round: reviewRound,
+            verdict: 'needs-fix',
+            blockingCount: allFindings.filter((f) => f.severity === 'blocking').length,
+            totalFindings: allFindings.length,
+            preReviewRevision: activeRevision ?? null,
+            verdictRevision,
+          });
+          const lateArb = reviewOut.lateRepairArbitration;
+          if (lateArb && (lateArb.triggered || lateArb.isFinalRound || reviewRound >= 3)) {
+            onAuditDecision?.({
+              guard: 'late-repair-behavior-change-arbitration',
+              turn,
+              round: reviewRound,
+              recipient: 'builder_repair_prompt',
+              revision: verdictRevision,
+              mode: lateArb.categories?.length ? lateArb.categories.join(',') : 'none',
+              paths: [...new Set((lateArb.matchedFindings ?? []).map((m) => m.path).filter(Boolean))],
+              delivery_count: lateArb.triggered ? 1 : 0,
+              eligible: Boolean(lateArb.triggered),
+              delivered: Boolean(lateArb.triggered),
+              suppression_reason: lateArb.suppressionReason ?? null,
+            });
+          }
+          if (guardOn('repair-repro-before-edit')) {
+            repairReproGate.beginRepairRound(reviewRound);
+          }
+          if (guardOn('pre-review-probe-ratchet') || guardOn('probe-drift-review-audit')) {
+            probeRatchet.snapshotBeforeRepair({
+              cwd: sessionCwd,
+              workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+              editedPaths: [...allSessionEditedPaths],
+              changedFiles: observations.git?.changed_files ?? [],
+              untrackedFiles: observations.git?.untracked_files ?? [],
+              reviewRound,
+            });
+          }
+          if (guardOn('recursion-cutoff-audit')) {
+            recursionCutoff.snapshotBeforeReview({
+              cwd: sessionCwd,
+              baseRef: buildStart?.head || 'HEAD',
+            });
+          }
+          if (guardOn('boundary-purity-audit')) {
+            boundaryPurity.snapshotBeforeReview({
+              cwd: sessionCwd,
+              baseRef: buildStart?.head || 'HEAD',
+            });
+          }
         }
         // Return to builder for repair (needs-fix, failed, timeout, cancelled NEVER count as pass).
         if (rr.verdict === 'cancelled' && (cancellationRecorded || deliveryCtx.signal?.aborted)) {
@@ -2574,7 +4374,7 @@ export function createPiHookController({
           reviewSkipped: true,
           reason: reviewOut.failure_reason,
           reviewResult: null,
-          decision,
+          decision: withUnresolvedAdapterGaps(decision),
           outcomes,
         };
       }
@@ -2616,7 +4416,7 @@ export function createPiHookController({
       : optedOut ? REVIEW_OPT_OUT_REASON : undefined);
     const reviewSkipReason = witnessReplacesReview ? describeSkippedWitnesses(decision, observations.git)
       : sameFailedReview ? `the last review attempt did not complete (${lastReviewFailure})`
-      : reviewsDisabled ? null : describeSkippedReview(decision);
+      : reviewsDisabled ? null : describeSkippedReview(decision, observations);
     return {
       accepted: true,
       refused: false,
@@ -2625,7 +4425,7 @@ export function createPiHookController({
       ...(lastVerifierOutcome ? { verifierOutcome: lastVerifierOutcome } : {}),
       ...reviewAnswer,
       ...(fixesAlreadyReviewed ? { fixesAlreadyReviewed: true } : {}),
-      decision,
+      decision: withUnresolvedAdapterGaps(decision),
       outcomes,
     };
   }
@@ -2956,7 +4756,8 @@ export function createPiHookController({
   function unanswered(result, reviewedDiff) {
     return {
       result, reviewedDiff, lastDiff: reviewedDiff,
-      open: findingsToAnswer(result), rejected: [], fixed: [], refused: false, stopped: false,
+      open: findingsToAnswer(result), rejected: [], fixed: [],
+      emptyDispositionPrompted: false, refused: false, stopped: false,
     };
   }
 
@@ -2973,7 +4774,31 @@ export function createPiHookController({
    * once, then stops without accepting: a builder that cannot answer must not
    * loop, and must not finish either.
    */
-  function answerOpenReview(review, { rejected_findings: rejections = [], fixed_findings: fixes = [], requirements = '' }, git, notify) {
+  function summaryClaimsFindingResolution(event, explicitEmptyArrays) {
+    const text = [event?.summary, event?.notes]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .join('\n');
+    if (!text) return false;
+    const mentionsFindingResolution =
+      /\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|reject(?:ed|s|ing)?|dismiss(?:ed|es|ing)?)\b[\s\S]{0,140}\b(?:findings?|F\d+)\b|\b(?:findings?|F\d+)\b[\s\S]{0,100}\b(?:fix(?:ed|es)?|resolv(?:ed|es)?|address(?:ed|es)?|reject(?:ed|s)?|dismiss(?:ed|es)?|advisory|not applicable|already)\b/i.test(
+        text,
+      );
+    if (mentionsFindingResolution) return true;
+    return (
+      explicitEmptyArrays &&
+      /\b(?:fix(?:ed|es)?|resolv(?:ed|es)?|address(?:ed|es)?|reject(?:ed|s)?|dismiss(?:ed|es)?)\b/i.test(text)
+    );
+  }
+
+  function answerOpenReview(review, event = {}, git, notify) {
+    const rawRejections = event.rejected_findings;
+    const rawFixes = event.fixed_findings;
+    const rejections = Array.isArray(rawRejections) ? rawRejections : [];
+    const fixes = Array.isArray(rawFixes) ? rawFixes : [];
+    const requirements = event.requirements ?? '';
+    const explicitEmptyArrays =
+      (Array.isArray(rawFixes) && rawFixes.length === 0) ||
+      (Array.isArray(rawRejections) && rawRejections.length === 0);
     const diffSha256 = currentChange(git);
     const changed = diffSha256 !== undefined && diffSha256 !== review.lastDiff;
     const isRejected = number => review.rejected.some(r => r.number === number);
@@ -2984,6 +4809,7 @@ export function createPiHookController({
       review.fixed = [];
     }
     const problems = [];
+    const citationFormatNumbers = new Set();
     // A finding can be rejected even when it does not require an answer.
     const findingCount = listFindings(review.result).length;
     for (const { finding: number, requirement, evidence } of rejections) {
@@ -2991,16 +4817,27 @@ export function createPiHookController({
       if (review.fixed.includes(number) || isRejected(number)) continue;
       if (evidence !== undefined) {
         if (requirement !== undefined) {
-          problems.push(`Finding ${number}: give either a requirement or factual evidence, not both.`);
+          problems.push(
+            `Finding ${number}: give either a requirement or factual evidence, not both (e.g. { "finding": ${number}, "evidence": "path/to/file:line: exact code from that line" } or { "finding": ${number}, "requirement": "exact contiguous clause from the spec" }), and move commentary into notes or summary.`,
+          );
+          citationFormatNumbers.add(number);
         } else if (citesSource(checkoutRoot(sessionCwd), evidence)) {
           review.rejected.push({ number, evidence, verified: false });
         } else {
-          problems.push(`Finding ${number}: cite a repository-relative path, line number and at least 8 exact characters from that line.`);
+          const explained = explainSourceCitationFailure(checkoutRoot(sessionCwd), evidence, { number });
+          problems.push(explained.message);
+          if (explained.reason === 'trailing_commentary') {
+            citationFormatNumbers.add(number);
+          }
         }
       } else if (quotesRequirement(requirement, requirements)) {
         review.rejected.push({ number, requirement: String(requirement) });
       } else {
-        problems.push(`Finding ${number} was not rejected: "${requirement}" is not in the spec or the user's messages. Quote the requirement's own words, not only its ID.`);
+        const explained = explainRequirementQuoteFailure(requirement, requirements, { number });
+        problems.push(explained.message);
+        if (explained.reason === 'composite_quote') {
+          citationFormatNumbers.add(number);
+        }
       }
     }
     const failedRejection = number => rejections.some(r => r.finding === number);
@@ -3036,23 +4873,72 @@ export function createPiHookController({
     review.open = open;
     if (changed) review.lastDiff = diffSha256;
     const list = open.map(number => describeFinding(review.result, number)).join('\n');
+    if (
+      !review.citationFormatPrompted &&
+      open.length > 0 &&
+      open.every(number => citationFormatNumbers.has(number)) &&
+      problems.length === citationFormatNumbers.size
+    ) {
+      review.citationFormatPrompted = true;
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'citation_format',
+        openFindings: [...open],
+        reason: [
+          'Cannot finish yet — your factual rejection cited real on-disk source code, but included extra commentary inside the evidence field:',
+          list,
+          ...problems,
+          'Resubmit modulator_complete_build with ONLY `path:line: <exact source text>` in `evidence` (move your explanation into `notes` or `summary`).',
+        ].join('\n'),
+      };
+    }
+    if (
+      fixes.length === 0 &&
+      rejections.length === 0 &&
+      !review.emptyDispositionPrompted &&
+      !review.refused &&
+      summaryClaimsFindingResolution(event, explicitEmptyArrays)
+    ) {
+      review.emptyDispositionPrompted = true;
+      return {
+        accepted: false,
+        refused: true,
+        hold: 'findings_format',
+        openFindings: [...open],
+        reason: [
+          `Structured dispositions required for open finding ID(s) [${open.join(', ')}] — your summary claims findings were resolved in prose, but fixed_findings and rejected_findings were both empty. Prose in summary never closes findings.`,
+          `Resubmit modulator_complete_build with explicit structured arguments covering [${open.join(', ')}]:`,
+          `- fixed_findings: [<number>, ...] for each finding your changes fixed`,
+          `- rejected_findings: [{ "finding": <number>, "requirement": "<exact words from the spec or the user>" }] or [{ "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }] for each finding you reject`,
+          'Open review findings requiring structured disposition:',
+          list,
+        ].join('\n'),
+      };
+    }
+    const missingDispositionsAfterEdit = repaired && fixes.length === 0 && rejections.length === 0;
     if (!review.refused) {
       review.refused = true;
+      const dispositionLead = missingDispositionsAfterEdit
+        ? `Dispositions missing after edits — explicitly map open finding ID(s) [${open.join(', ')}] when calling modulator_complete_build (e.g. fixed_findings: [${open.join(', ')}] for findings you fixed, or rejected_findings for any you reject; edits never auto-close findings).`
+        : null;
       return {
-        accepted: false, refused: true, hold: 'findings',
+        accepted: false, refused: true, hold: 'findings', openFindings: [...open],
         reason: [
+          dispositionLead,
           'Cannot finish yet. These review findings are neither fixed nor rejected:', list, ...problems,
           ['Fix each correct finding.', effectiveFixHelp(), effectiveRejectionHelp()].filter(Boolean).join(' '),
           'If you finish again without doing either, the build stops and the user is told that these findings are open.',
-        ].join('\n'),
+        ].filter(Boolean).join('\n'),
       };
     }
     if (!review.stopped) {
       review.stopped = true;
+      lastStoppedFinishKey = `${turn}::${diffSha256 ?? ''}`;
       notify(`modulator: the build stopped and was not accepted. These review findings are still open:\n${list}\nTell the agent to fix them, or which ones to skip.`);
     }
     return {
-      accepted: false, refused: true, stopped: true,
+      accepted: false, refused: true, stopped: true, hold: 'findings_stopped', openFindings: [...open],
       reason: ['Build stopped, not accepted. These review findings are still open:', list, ...problems].join('\n'),
     };
   }
@@ -3110,12 +4996,15 @@ export function createPiHookController({
     if (role !== 'chat' && finalMessage?.stopReason === 'length') return continueCutOffReply(event, ctx);
 
     const entries = Array.isArray(event.entries) ? event.entries : [];
-    const continueWith = content => {
+    const continueWith = (content, ruleIds) => {
       settleContinued = true;
       return {
         entries: [
           ...entries,
-          { type: 'custom_message', customType: 'modulator-finish-refusal', content, display: false },
+          {
+            type: 'custom_message', customType: 'modulator-finish-refusal', content, display: false,
+            ...(ruleIds?.length ? { details: { ruleIds } } : {}),
+          },
         ],
         continue: true,
       };
@@ -3135,6 +5024,16 @@ export function createPiHookController({
         type: 'finish', session_id: sessionId, phase, role, turn, seq,
         finish_status: 'attempt', finish_kind: 'review_verdict', ...review,
       })) review = null;
+    }
+
+    if (role === 'build' && openReview?.stopped) {
+      const gitNow = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      const nowKey = `${turn}::${currentChange(gitNow) ?? ''}`;
+      if (lastStoppedFinishKey === nowKey) {
+        return undefined;
+      }
     }
 
     const textReport = !review && role === 'build' && !canUseCompletionTool()
@@ -3167,9 +5066,10 @@ export function createPiHookController({
         }],
       };
     }
-    return continueWith(review
+    const content = review
       ? `${result.reason}\nThen give your complete verdict again: call modulator_complete_review, or reply with only the JSON.`
-      : result.reason);
+      : result.reason;
+    return continueWith(content, result.ruleIds);
   }
 
   /**
@@ -3308,10 +5208,528 @@ export function createPiHookController({
         cwd: sessionCwd,
         baseRef: buildStart?.head || 'HEAD',
         currentRevision: evidenceRevision(git),
-        reconciledTestFiles,
+        reconciledTestFiles: [...latestFinishBaselineRecs, ...(reconciledTestFiles ?? [])],
         retiredChecks: retired,
         remainingGaps,
       });
+    },
+    evaluateProbeRatchet({ reconciledProbes = [] } = {}) {
+      return probeRatchet.evaluate({
+        cwd: sessionCwd,
+        workbenchDir: workbench?.dir ?? explicitWorkbenchDir ?? getWorkbenchDir(),
+        reconciledProbes,
+      });
+    },
+    evaluateSiblingSearch({ ruledOut = [] } = {}) {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      return siblingSearch.evaluate({
+        cwd: sessionCwd,
+        editedPaths: [...allSessionEditedPaths],
+        changedFiles: git?.changed_files ?? [],
+        ruledOut,
+        revision: evidenceRevision(git),
+      });
+    },
+    evaluateVerificationIntegrity() {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      return verificationIntegrity.evaluate({
+        cwd: sessionCwd,
+        editedPaths: [...allSessionEditedPaths],
+        changedFiles: git?.changed_files ?? [],
+      });
+    },
+    evaluateInteractionCoverage({ matrixRows = null } = {}) {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      return analyzeRequirementInteractions({
+        cwd: sessionCwd,
+        matrixRows: matrixRows ?? lastKnownMatrixRows,
+        editedPaths: [...allSessionEditedPaths],
+        changedFiles: git?.changed_files ?? [],
+        untrackedFiles: git?.untracked_files ?? [],
+      });
+    },
+    evaluateDiscoveredPathRadar({ ruledOutPaths = [] } = {}) {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      return discoveredPathRadar.evaluate({
+        cwd: sessionCwd,
+        editedPaths: [
+          ...allSessionEditedPaths,
+          ...(git?.changed_files ?? []),
+          ...(git?.untracked_files ?? []),
+        ],
+        ruledOutPaths,
+      });
+    },
+    evaluateFalsificationContracts({ specText = null, matrixRows = null } = {}) {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      const res = analyzeFalsificationAndPublicContracts({
+        cwd: sessionCwd,
+        specText: specText ?? resolveAttachedSpecText(),
+        matrixRows: matrixRows ?? lastKnownMatrixRows,
+        editedPaths: [...allSessionEditedPaths],
+        changedFiles: git?.changed_files ?? [],
+        untrackedFiles: git?.untracked_files ?? [],
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) reviewerAuditTelemetry.falsificationContractsDelivered += 1;
+      return res;
+    },
+    evaluateRepresentationConsumers({ ruledOutPaths = [] } = {}) {
+      const res = analyzeRepresentationConsumerSweep({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        ruledOutPaths: [...verifiedSiblingPaths(), ...(ruledOutPaths || [])],
+      });
+      if (res?.triggered) reviewerAuditTelemetry.representationConsumersDelivered += 1;
+      return res;
+    },
+    evaluateContextVariation() {
+      const res = analyzeContextVariationFalsification({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.contextVariationDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: `${res.reason}_advisory_cap_reached`,
+            bullets: [],
+          };
+        }
+        if (res.reason === 'nested_binding_mode_myopia') {
+          reviewerAuditTelemetry.nestedBindingAdvisoryDelivered += 1;
+        }
+        reviewerAuditTelemetry.contextVariationDelivered += 1;
+      }
+      return res;
+    },
+    evaluateSetupWeakening() {
+      const res = setupWeakening.evaluate({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.weakenedTests?.length > 0 || res?.hasMaskingRisk) {
+        reviewerAuditTelemetry.setupWeakeningDelivered += 1;
+      }
+      return res;
+    },
+    evaluateConvergentPaths() {
+      const res = analyzeConvergentPathAgreement({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) reviewerAuditTelemetry.convergentPathsDelivered += 1;
+      return res;
+    },
+    evaluateSnapshotRollback() {
+      const res = analyzeSnapshotRollbackFidelity({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.snapshotRollbackDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'snapshot_rollback_advisory_cap_reached',
+            bullets: [],
+          };
+        }
+        reviewerAuditTelemetry.snapshotRollbackDelivered += 1;
+      }
+      return res;
+    },
+    evaluateEvaluatorParity() {
+      const res = analyzeEvaluatorRegistrationParity({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.evaluatorParityDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'evaluator_parity_advisory_cap_reached',
+            bullets: [],
+          };
+        }
+        reviewerAuditTelemetry.evaluatorParityDelivered += 1;
+      }
+      return res;
+    },
+    evaluateRecursionCutoff() {
+      const res = analyzeRecursionCutoffAndSymbolicStop({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        beforeGuards: recursionCutoff.getPreReviewGuards(),
+        includeRemovedBaselineAsBefore: reviewRound > 0,
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.recursionCutoffDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'recursion_cutoff_advisory_cap_reached',
+            bullets: [],
+          };
+        }
+        reviewerAuditTelemetry.recursionCutoffDelivered += 1;
+      }
+      return res;
+    },
+    evaluateExpectedOutputFormat() {
+      const res = analyzeExpectedOutputFormat({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.expectedOutputFormatDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'expected_output_format_advisory_cap_reached',
+            bullets: [],
+          };
+        }
+        reviewerAuditTelemetry.expectedOutputFormatDelivered += 1;
+      }
+      return res;
+    },
+    evaluateSiblingContinuation() {
+      const res = analyzeSiblingContinuationScope({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.siblingContinuationDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'sibling_continuation_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.siblingContinuationDelivered += 1;
+      }
+      return res;
+    },
+    evaluateContainerInheritance() {
+      const res = analyzeContainerGateAndInheritanceInvalidation({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.containerInheritanceDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'container_inheritance_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.containerInheritanceDelivered += 1;
+      }
+      return res;
+    },
+    evaluatePartialLoadWriteSet() {
+      const res = analyzePartialLoadWriteSet({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.partialLoadWriteSetDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'partial_load_write_set_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.partialLoadWriteSetDelivered += 1;
+      }
+      return res;
+    },
+    evaluateBoundaryPurity({ specText = null } = {}) {
+      const res = analyzeBoundaryPurityAndStdoutContract({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        beforeLazyImports: reviewRound > 0 ? boundaryPurity.getPreReviewLazyImports() : null,
+        specText: specText ?? resolveAttachedSpecText(),
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.boundaryPurityDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'boundary_purity_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.boundaryPurityDelivered += 1;
+      }
+      return res;
+    },
+    evaluateExceptionAndCachedDelegate() {
+      const res = analyzeExceptionScopeAndCachedDelegate({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      const revMeta = {
+        revision: lastObservedRevision,
+        turn,
+        round: reviewRound + 1,
+      };
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered >= 2) {
+          exceptionAndCachedDelegate.recordReviewerEvaluation(res, {
+            ...revMeta,
+            delivered: false,
+            deliveryCount: reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered,
+            suppressionReason: 'exception_and_cached_delegate_advisory_cap_reached',
+          });
+          return {
+            ...res,
+            triggered: false,
+            reason: 'exception_and_cached_delegate_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered += 1;
+        exceptionAndCachedDelegate.recordReviewerEvaluation(res, {
+          ...revMeta,
+          delivered: true,
+          deliveryCount: reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered,
+          suppressionReason: null,
+        });
+      } else {
+        exceptionAndCachedDelegate.observeSnapshot(res, revMeta);
+      }
+      return res;
+    },
+    evaluateLifecycleAndProvenance() {
+      const res = analyzeLifecycleAndProvenance({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      lifecycleAndProvenance.observeSnapshot(res);
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.lifecycleAndProvenanceDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'lifecycle_and_provenance_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.lifecycleAndProvenanceDelivered += 1;
+      }
+      return res;
+    },
+    evaluatePostF0Preservation() {
+      if (!postF0Preservation.hasBaseline()) {
+        return {
+          triggered: false,
+          triggers: [],
+          findings: [],
+          bullets: [],
+          primaryBullet: '',
+          auditBlock: '',
+        };
+      }
+      const res = analyzePostF0PreservationDelta({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+        baselineFiles: postF0Preservation.getBaselineFiles(),
+      });
+      postF0Preservation.observeSnapshot(res);
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.postF0PreservationDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'post_f0_preservation_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.postF0PreservationDelivered += 1;
+      }
+      return res;
+    },
+    evaluateHiddenSymbolAndReasonPair() {
+      const res = analyzeHiddenSymbolAndReasonPair({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      hiddenSymbolAndReasonPair.observeSnapshot(res);
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.hiddenSymbolAndReasonPairDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'hidden_symbol_and_reason_pair_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.hiddenSymbolAndReasonPairDelivered += 1;
+      }
+      return res;
+    },
+    evaluateExternalConsumerContract() {
+      const res = analyzeExternalConsumerContract({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      externalConsumerContract.observeSnapshot(res);
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.externalConsumerContractDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'external_consumer_contract_advisory_cap_reached',
+            bullets: [],
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.externalConsumerContractDelivered += 1;
+      }
+      return res;
+    },
+    evaluateIndependentObserver() {
+      const res = analyzeIndependentObserverGaps({
+        cwd: sessionCwd,
+        baseRef: buildStart?.head || 'HEAD',
+      });
+      if (res?.triggered) {
+        if (reviewerAuditTelemetry.independentObserverDelivered >= 2) {
+          return {
+            ...res,
+            triggered: false,
+            reason: 'independent_observer_advisory_cap_reached',
+            auditBlock: '',
+          };
+        }
+        reviewerAuditTelemetry.independentObserverDelivered += 1;
+        onAuditDecision?.({
+          guard: 'independent-observer-review-audit',
+          decision: 'delivered',
+          kinds: res.findings.map((f) => f.kind),
+          findingCount: res.findings.length,
+          turn,
+        });
+      }
+      return res;
+    },
+    evaluateWorkbenchSoftFailures() {
+      return workbenchSoftFailure.evaluate();
+    },
+    getBuildLifecycleSummary() {
+      const git = sessionCwd
+        ? captureGitObservation(sessionCwd, { disabledRules: roleDisabledRules() }).git
+        : null;
+      const finalRev = currentChange(git) ?? evidenceRevision(git) ?? null;
+      const acct = adapter.getSessionAccounting(sessionId);
+      const totalSpendUsd = Number(((acct?.spentUsd ?? 0) + (pendingUsage.spend_usd ?? 0)).toFixed(6));
+      const f0Spend = f0LifecycleSnapshot?.spendUsd ?? totalSpendUsd;
+      const f0Turn = f0LifecycleSnapshot?.turn ?? turn;
+      return {
+        f0: f0LifecycleSnapshot,
+        reviewRounds: structuredClone(reviewRoundTelemetry),
+        finalRevision: finalRev,
+        f0PreservedUnchanged: Boolean(f0LifecycleSnapshot?.revision && f0LifecycleSnapshot.revision === finalRev),
+        totalReviewRounds: reviewRound,
+        totalRepairRounds: repairRound,
+        repairTurns: Math.max(0, turn - f0Turn),
+        repairSpendUsd: Number(Math.max(0, totalSpendUsd - f0Spend).toFixed(6)),
+        totalRejectedFindings: reviewRoundTelemetry.reduce((s, r) => s + (r.findingsRejectedCount ?? 0), 0),
+        totalMutatedPreReviewProbes: reviewRoundTelemetry.reduce((s, r) => s + (r.preReviewProbesMutatedCount ?? 0), 0),
+        totalReproGateBlocks: repairReproGate.getState().totalBlocks,
+        guardTelemetry: {
+          representationConsumers: {
+            ...representationConsumers.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.representationConsumersDelivered,
+          },
+          contextVariation: {
+            ...contextVariation.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.contextVariationDelivered,
+          },
+          setupWeakening: {
+            ...setupWeakening.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.setupWeakeningDelivered,
+          },
+          falsificationContracts: {
+            ...falsificationContract.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.falsificationContractsDelivered,
+          },
+          convergentPaths: {
+            ...convergentPaths.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.convergentPathsDelivered,
+          },
+          snapshotRollback: {
+            ...snapshotRollback.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.snapshotRollbackDelivered,
+          },
+          evaluatorParity: {
+            ...evaluatorParity.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.evaluatorParityDelivered,
+          },
+          recursionCutoff: {
+            ...recursionCutoff.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.recursionCutoffDelivered,
+          },
+          expectedOutputFormat: {
+            ...expectedOutputFormat.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.expectedOutputFormatDelivered,
+          },
+          boundaryPurity: {
+            ...boundaryPurity.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.boundaryPurityDelivered,
+          },
+          exceptionAndCachedDelegate: {
+            ...exceptionAndCachedDelegate.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.exceptionAndCachedDelegateDelivered,
+          },
+          lifecycleAndProvenance: {
+            ...lifecycleAndProvenance.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.lifecycleAndProvenanceDelivered,
+          },
+          postF0Preservation: {
+            ...postF0Preservation.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.postF0PreservationDelivered,
+          },
+          hiddenSymbolAndReasonPair: {
+            ...hiddenSymbolAndReasonPair.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.hiddenSymbolAndReasonPairDelivered,
+          },
+          externalConsumerContract: {
+            ...externalConsumerContract.getState(),
+            reviewerAuditEvaluationsTriggered: reviewerAuditTelemetry.externalConsumerContractDelivered,
+          },
+          verificationIntegrity: verificationIntegrity.getState(),
+          repairReproGate: {
+            totalBlocks: repairReproGate.getState().totalBlocks,
+            rounds: repairReproGate.getState().rounds,
+          },
+        },
+      };
     },
     getState() {
       return {
@@ -3338,6 +5756,34 @@ export function createPiHookController({
         },
         lateSpecRecall: lateSpecRecall.getState(),
         contradictoryEvidence: contradictoryEvidence.getState(),
+        probeRatchet: probeRatchet.getState(),
+        siblingSearch: siblingSearch.getState(),
+        verificationIntegrity: verificationIntegrity.getState(),
+        interactionCoverage: interactionCoverage.getState(),
+        repairReproGate: repairReproGate.getState(),
+        discoveredPathRadar: discoveredPathRadar.getState(),
+        falsificationContract: falsificationContract.getState(),
+        representationConsumers: representationConsumers.getState(),
+        contextVariation: contextVariation.getState(),
+        setupWeakening: setupWeakening.getState(),
+        workbenchSoftFailure: workbenchSoftFailure.getState(),
+        evaluatorParity: evaluatorParity.getState(),
+        recursionCutoff: recursionCutoff.getState(),
+        expectedOutputFormat: expectedOutputFormat.getState(),
+        boundaryPurity: boundaryPurity.getState(),
+        exceptionAndCachedDelegate: exceptionAndCachedDelegate.getState(),
+        lifecycleAndProvenance: lifecycleAndProvenance.getState(),
+        postF0Preservation: postF0Preservation.getState(),
+        hiddenSymbolAndReasonPair: hiddenSymbolAndReasonPair.getState(),
+        externalConsumerContract: externalConsumerContract.getState(),
+        passingSelectionRetention: passingSelectionRetention.getState(),
+        lastObservedRevision,
+        buildLifecycle: {
+          f0: f0LifecycleSnapshot,
+          reviewRounds: structuredClone(reviewRoundTelemetry),
+          totalReviewRounds: reviewRound,
+          totalRepairRounds: repairRound,
+        },
       };
     },
     getEmittedEvents() {

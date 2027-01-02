@@ -2,13 +2,42 @@
 // record store intentionally omits message text and individual review usage.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { appendFileSync, constants, copyFileSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { resolveQuietBuildDisabledRules } from '../../config/builtin-guards.mjs';
+import { findingsToAnswer } from './isolated-review.mjs';
 import { checkoutRoot, isPathOutsideCheckout } from './observations.mjs';
 
 const F0_GIT_TIMEOUT_MS = 30_000;
 const F0_GIT_MAX_BUFFER = 32 * 1024 * 1024;
+const SAFE_SUMMARY_TOKEN_RE = /^[A-Za-z0-9_.:/-]{1,80}$/;
+
+function sanitizeSummaryToken(value, fallback = null) {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return SAFE_SUMMARY_TOKEN_RE.test(trimmed) ? trimmed : fallback;
+}
+
+function summarizeUnresolvedChecks(result) {
+  const rawGaps = Array.isArray(result?.unresolvedChecks)
+    ? result.unresolvedChecks
+    : Array.isArray(result?.decision?.remaining_gaps)
+      ? result.decision.remaining_gaps
+      : [];
+  const summarized = [];
+  for (const gap of rawGaps) {
+    if (!gap) continue;
+    const rawBlocks = gap.blocksReview ?? gap.blocks_review;
+    if (rawBlocks === false) continue;
+    const ruleId = sanitizeSummaryToken(gap.ruleId ?? gap.rule_id);
+    if (!ruleId) continue;
+    summarized.push({
+      rule_id: ruleId,
+      reason: sanitizeSummaryToken(gap.reason, 'retry_limit_exhausted'),
+      blocks_review: typeof rawBlocks === 'boolean' ? rawBlocks : null,
+    });
+  }
+  return summarized;
+}
 
 /**
  * Path of the pack that the A/B runner compares, or null. The runner keeps it outside the working
@@ -55,8 +84,20 @@ export function captureStudyPreFinishPatch({ cwd, stateDir, baseSha = null, patc
     }
     const base = (baseSha && baseSha.trim()) || git(root, ['rev-parse', 'HEAD']).trim();
     tmpDir = mkdtempSync(join(stateDir, '.f0-idx-'));
-    const indexEnv = { GIT_INDEX_FILE: join(tmpDir, 'index') };
-    git(root, ['read-tree', base], indexEnv);
+    const tmpIndex = join(tmpDir, 'index');
+    const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+    // Start from the checkout's index so Git can skip unchanged files. Hashing every file can
+    // exceed the time limit in a large repository.
+    const indexPath = resolve(root, git(root, ['rev-parse', '--git-path', 'index']).replace(/\n$/, ''));
+    const indexStat = statSync(indexPath, { throwIfNoEntry: false });
+    if (indexStat) {
+      copyFileSync(indexPath, tmpIndex);
+      // Git re-reads files changed at or after the index's own timestamp. A newer copy would miss
+      // same-size edits made in that second.
+      const seconds = Math.floor(indexStat.mtimeMs / 1000);
+      utimesSync(tmpIndex, seconds, seconds);
+    }
+    git(root, ['read-tree', '--reset', base], indexEnv);
     git(root, ['add', '-A', '--', '.', ':(exclude).modulator'], indexEnv);
     const patchBuf = git(
       root,
@@ -97,8 +138,12 @@ export function piStudyOptions({ stateDir, cwd, env = process.env, preset = 'def
     }
   }
   let lastTurn = null;
+  let lastSubmittedRevision = null;
+  let lastFinishRecordKey = null;
+  let lastAuditDecisionKey = null;
   let appliedPresetLog = null;
   let f0Captured = false;
+  let pendingReviewAudit = null;
   function log(row) {
     appendFileSync(join(stateDir, 'ab-' + stage + '.jsonl'), JSON.stringify(row) + '\n', {
       mode: 0o600, flag: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
@@ -130,10 +175,38 @@ export function piStudyOptions({ stateDir, cwd, env = process.env, preset = 'def
     hooks: {
       onEvent(event) {
         lastTurn = event.turn;
+        const evGit = event.observations?.git;
+        const evRev = evGit?.review_sha256 ?? evGit?.diff_sha256 ?? null;
+        if (event.type === 'finish' && event.role === 'build' && event.finish_status === 'attempt' && evRev) {
+          lastSubmittedRevision = evRev;
+        }
         if (event.review_result && event.review_result.reviewer_session_id !== event.session_id) {
           const { reviewer_session_id, usage, verdict, findings } = event.review_result;
-          log({ type: 'review', reviewer_session_id, usage, verdict, findings: findings?.length ?? 0, at: event.timestamp });
+          const rawFindingsCount = findings?.length ?? 0;
+          // The verdict was validated before the event shed its private finding details.
+          const actionableFindingsCount = verdict === 'needs-fix' ? findingsToAnswer(event.review_result).length : 0;
+          const auditMeta = pendingReviewAudit;
+          pendingReviewAudit = null;
+          log({
+            type: 'review',
+            reviewer_session_id,
+            usage,
+            verdict,
+            findings: rawFindingsCount,
+            raw_findings: rawFindingsCount,
+            actionable_findings: actionableFindingsCount,
+            submitted_revision: lastSubmittedRevision,
+            verdict_revision: evRev ?? lastSubmittedRevision,
+            ...(auditMeta ? auditMeta : {}),
+            at: event.timestamp,
+          });
         }
+      },
+      onReviewAudit({ guards = [], bytes = 0 } = {}) {
+        pendingReviewAudit = {
+          audit_guards: Array.isArray(guards) ? [...guards] : [],
+          audit_bytes: Number.isFinite(bytes) ? Math.max(0, Math.floor(bytes)) : 0,
+        };
       },
       onFirstFinishAttempt({ cwd: finishCwd = cwd, baseSha = null, turn = lastTurn, leafId = null } = {}) {
         if (stage !== 'build' || f0Captured) return;
@@ -163,13 +236,73 @@ export function piStudyOptions({ stateDir, cwd, env = process.env, preset = 'def
           ...(result?.parseError ? { parse_error: result.parseError } : {}),
         });
       },
+      onAuditDecision(decision) {
+        if (!decision || typeof decision !== 'object') return;
+        const dedupKey = JSON.stringify([
+          decision.guard ?? null,
+          decision.recipient ?? null,
+          decision.mode ?? null,
+          decision.paths ?? [],
+          decision.revision ?? null,
+          decision.delivery_count ?? 0,
+          Boolean(decision.eligible),
+          Boolean(decision.delivered),
+          decision.suppression_reason ?? null,
+        ]);
+        if (dedupKey === lastAuditDecisionKey) return;
+        lastAuditDecisionKey = dedupKey;
+        log({
+          type: 'audit_decision',
+          guard: decision.guard ?? 'unknown',
+          turn: decision.turn ?? lastTurn,
+          ...(decision.round != null ? { round: decision.round } : {}),
+          recipient: decision.recipient ?? null,
+          ...(decision.revision ? { revision: decision.revision } : {}),
+          mode: decision.mode ?? null,
+          ...(Array.isArray(decision.paths) && decision.paths.length > 0 ? { paths: decision.paths } : {}),
+          delivery_count: decision.delivery_count ?? 0,
+          eligible: Boolean(decision.eligible),
+          delivered: Boolean(decision.delivered),
+          ...(decision.suppression_reason ? { suppression_reason: decision.suppression_reason } : {}),
+          at: new Date().toISOString(),
+        });
+      },
       // Why a build ended without a review appears nowhere else when it settles without the completion tool.
       onFinishResult(result) {
+        const finalRev =
+          result.event?.observations?.git?.review_sha256 ??
+          result.event?.observations?.git?.diff_sha256 ??
+          lastSubmittedRevision ??
+          null;
+        const isTerminalFinish = Boolean(result.accepted || result.stopped);
+        const unresolvedChecks = isTerminalFinish ? summarizeUnresolvedChecks(result) : [];
+        const verificationComplete = isTerminalFinish ? unresolvedChecks.length === 0 : null;
+        const dedupKey = JSON.stringify([
+          lastTurn,
+          finalRev,
+          Boolean(result.accepted),
+          Boolean(result.stopped),
+          result.hold ?? null,
+          result.openFindings ?? null,
+          verificationComplete,
+          unresolvedChecks,
+        ]);
+        if (dedupKey === lastFinishRecordKey) return;
+        lastFinishRecordKey = dedupKey;
         log({
           type: 'finish', turn: lastTurn, accepted: result.accepted,
+          ...(finalRev ? { revision: finalRev } : {}),
+          ...(result.stopped ? { stopped: true } : {}),
+          ...(isTerminalFinish ? { verification_complete: verificationComplete } : {}),
+          ...(unresolvedChecks.length > 0 ? { unresolved_checks: unresolvedChecks } : {}),
+          ...(Array.isArray(result.openFindings) && result.openFindings.length > 0
+            ? { open_findings: result.openFindings }
+            : {}),
           repair_after: result.enteredRepairPhase ? result.reviewResult?.reviewer_session_id ?? null : null,
           skip_reason: result.reviewSkipReason ?? null,
           blocked_reason: result.reviewBlocked ? result.reason : null,
+          ...(result.hold ? { hold: result.hold } : {}),
+          ...(Array.isArray(result.ruleIds) && result.ruleIds.length > 0 ? { rule_ids: result.ruleIds } : {}),
           ...(result.verifierOutcome ? { verifier_outcome: result.verifierOutcome } : {}),
         });
       },

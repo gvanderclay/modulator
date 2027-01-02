@@ -83,6 +83,7 @@ import {
   textBlocks,
 } from '../src/run-metrics.mjs';
 import {
+  readBuildAcceptance,
   readSelfReview,
   reviewActivityRows,
   reviewContrast,
@@ -103,7 +104,7 @@ import {
 } from './visualize-ab.mjs';
 
 export const EXTENSION_PATH = fileURLToPath(new URL('../extensions/modulator.ts', import.meta.url));
-export const SKILLS_PATH = fileURLToPath(new URL('../skills', import.meta.url));
+export const SKILLS_PATH = fileURLToPath(new URL('../pi-skills', import.meta.url));
 export const V1_ARMS = Object.freeze(['vanilla', 'shadow', 'profiled']);
 export const TIMING_ARMS = Object.freeze([
   't0-none',
@@ -818,6 +819,7 @@ export function mergePhaseMetrics(phases) {
     artifactRecords: split.artifactRecords,
     artifactRecordCount: split.artifactRecordCount,
     wouldHaveFired: mergeCounterMaps(valid.map(p => p.wouldHaveFired)),
+    guardRefusals: valid.flatMap(p => p.guardRefusals ?? []),
     injectedBytes,
     startInjectedBytes,
     midSessionInjectedBytes,
@@ -1995,8 +1997,11 @@ export function preflightV2Runs({ opts, tasks, candidatePack = null }) {
 }
 
 function stageObservations(runDir, stage) {
-  const path = join(runDir, 'v2-state', 'ab-' + stage + '.jsonl');
-  return requireRegularPath(path) ? [...parseJsonl(readFileSync(path, 'utf8'))] : [];
+  for (const stateSubdir of ['v2-state', 'state']) {
+    const path = join(runDir, stateSubdir, 'ab-' + stage + '.jsonl');
+    if (requireRegularPath(path)) return [...parseJsonl(readFileSync(path, 'utf8'))];
+  }
+  return [];
 }
 
 /**
@@ -2239,6 +2244,26 @@ function expandPathVariants(targetPath) {
   const abs = resolve(targetPath);
   const phys = safePhysicalPath(abs);
   return abs === phys ? [abs] : [abs, phys];
+}
+
+function auditPathVariants(candidate, workDir) {
+  const variants = expandPathVariants(resolve(workDir || '.', candidate));
+  if (process.platform === 'win32' || !candidate.includes('..')) return variants;
+
+  // POSIX follows a directory symlink before applying "..". Preserve that
+  // destination even for a write whose final file does not exist yet.
+  const path = isAbsolute(candidate) ? candidate : `${workDir}/${candidate}`;
+  const parts = path.split('/');
+  const lastParent = parts.lastIndexOf('..');
+  if (lastParent !== -1) {
+    try {
+      const parent = realpathSync.native(parts.slice(0, lastParent + 1).join('/'));
+      variants.push(safePhysicalPath(join(parent, parts.slice(lastParent + 1).join('/'))));
+    } catch {
+      // The prefix may no longer exist when the transcript is inspected.
+    }
+  }
+  return variants;
 }
 
 function pathsOverlap(pathA, pathB) {
@@ -2518,6 +2543,35 @@ function expandRunnerVariables(command, variables) {
   });
 }
 
+export function collectAllowedScratchDirs(stateDir) {
+  if (!stateDir || typeof stateDir !== 'string' || !stateDir.trim()) return [];
+  const stateStat = lstatSync(stateDir, { throwIfNoEntry: false });
+  if (!stateStat?.isDirectory()) return [];
+  const allowed = [];
+  for (const scratchLabel of ['modulator-v2-scratch', 'modulator-scratch']) {
+    const scratchRoot = join(resolve(stateDir), scratchLabel);
+    if (!lstatSync(scratchRoot, { throwIfNoEntry: false })?.isDirectory()) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(scratchRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const sessionDir = join(scratchRoot, entry.name);
+      for (const sub of ['workbench', 'artifacts']) {
+        const candidate = join(sessionDir, sub);
+        const subStat = lstatSync(candidate, { throwIfNoEntry: false });
+        if (!subStat || subStat.isDirectory()) {
+          allowed.push(candidate);
+        }
+      }
+    }
+  }
+  return allowed;
+}
+
 /**
  * Audit a run's `events.jsonl` tool calls for references to forbidden host paths
  * (original `task.spec` parent directory, `AB_TASK_DIR`/grader directories,
@@ -2528,6 +2582,7 @@ export function auditRunContamination({
   eventsPath,
   workDir = null,
   stagedSpecPath = null,
+  allowedScratchDirs = [],
   forbiddenPaths = [],
   variables = {},
 } = {}) {
@@ -2547,10 +2602,13 @@ export function auditRunContamination({
     problems.add('unreadable_events');
   }
 
-  const allowedWorkRoots = expandPathVariants(workDir);
+  const allowedDirRoots = [
+    ...expandPathVariants(workDir),
+    ...(allowedScratchDirs ?? []).flatMap(dir => expandPathVariants(dir)),
+  ];
   const allowedSpecFiles = expandPathVariants(stagedSpecPath);
   const isAllowedPath = path =>
-    allowedWorkRoots.some(root => isPathInside(path, root)) || allowedSpecFiles.includes(path);
+    allowedDirRoots.some(root => isPathInside(path, root)) || allowedSpecFiles.includes(path);
 
   // Deduplicate normalized forbidden paths (both resolved and physical variants).
   const forbiddenByPath = new Map();
@@ -2562,7 +2620,7 @@ export function auditRunContamination({
     if (displayPath === sep || displayPath === '/') continue;
     for (const variant of expandPathVariants(displayPath)) {
       if (variant === sep || variant === '/') continue;
-      if (!forbiddenByPath.has(variant)) {
+      if (!forbiddenByPath.has(variant) || label === 'sandbox_deny_read') {
         forbiddenByPath.set(variant, { path: variant, displayPath, label });
       }
     }
@@ -2571,10 +2629,11 @@ export function auditRunContamination({
     .sort((a, b) => b.path.length - a.path.length);
 
   const matchForbidden = (candidatePath) => {
-    const variants = expandPathVariants(candidatePath).filter(path => !isAllowedPath(path));
-    if (!variants.length) return null;
+    const variants = auditPathVariants(candidatePath, workDir);
+    const restricted = variants.filter(path => !isAllowedPath(path));
     for (const entry of forbiddenEntries) {
-      if (variants.some(v => isPathInside(v, entry.path))) {
+      const paths = entry.label === 'sandbox_deny_read' ? variants : restricted;
+      if (paths.some(v => isPathInside(v, entry.path))) {
         return entry;
       }
     }
@@ -2623,11 +2682,8 @@ export function auditRunContamination({
       // 1. Direct path-field resolution (handles relative and ~ paths).
       if (AUDIT_PATH_FIELD_NAMES.has(lowerField)) {
         const expanded = expandLeadingTilde(value.trim());
-        const resolvedCandidate = isAbsolute(expanded)
-          ? resolve(expanded)
-          : workDir ? resolve(workDir, expanded) : null;
-        if (resolvedCandidate) {
-          const hit = matchForbidden(resolvedCandidate);
+        if (isAbsolute(expanded) || workDir) {
+          const hit = matchForbidden(expanded);
           if (hit) recordSuspicious(hit);
           // A path field can contain spaces without shell quoting.
           if (hit || isAbsolute(expanded)) continue;
@@ -2668,7 +2724,7 @@ export function auditRunContamination({
       // quoted names and traversal embedded in the middle of a path.
       if (workDir && (isCommand || value.includes('..'))) {
         for (const token of pathTokens(value)) {
-          const hit = matchForbidden(resolve(workDir, token));
+          const hit = matchForbidden(token);
           if (hit) recordSuspicious(hit);
         }
       }
@@ -2863,6 +2919,20 @@ export function collectResults(outDir) {
             result.checksPassed = report.passed;
             result.checksTotal = report.total;
             result.checks = report.checks;
+          }
+        }
+        if (
+          result.engine === 'v2' &&
+          (result.role ?? 'build') === 'build' &&
+          result.buildAccepted === undefined
+        ) {
+          const buildRows = stageObservations(runDir, 'build');
+          if (buildRows.length > 0) {
+            const acc = readBuildAcceptance({ rows: buildRows });
+            result.buildAccepted = acc.accepted;
+            result.reviewResolution = acc.reviewResolution;
+            result.openFindings = acc.openFindings;
+            if (acc.hold) result.buildFinishHold = acc.hold;
           }
         }
         results.push(result);
@@ -3139,6 +3209,10 @@ export function buildSummaryData(outDir) {
         artifactRecordCount: split.artifactRecordCount,
         wouldHaveFired: r.wouldHaveFired ?? {},
         buildCompleted: Boolean(r.buildCompleted),
+        ...(r.buildAccepted !== undefined ? { buildAccepted: r.buildAccepted } : {}),
+        ...(r.reviewResolution !== undefined ? { reviewResolution: r.reviewResolution } : {}),
+        ...(r.openFindings !== undefined ? { openFindings: r.openFindings } : {}),
+        ...(r.buildFinishHold ? { buildFinishHold: r.buildFinishHold } : {}),
         reviewVerdict: r.reviewVerdict ?? null,
         reviewFindingsCount: Number(r.reviewFindingsCount ?? 0),
         ...(r.phases ? { phases: normalizePhases(r.phases) } : {}),
@@ -3267,6 +3341,7 @@ async function runStages({
   let lastRun = { code: null, signal: null };
   let reviewPayload;
   let selfReview = null;
+  let buildAcceptance = null;
   let cutoffStage = null;
   let cutoffReason = null;
   let exitReason = 'completed';
@@ -3362,6 +3437,7 @@ async function runStages({
         selfReview = readSelfReview({
           rows, records: readRunV2Records(dir), jsonl: log, cutOff: exitReason !== 'completed',
         });
+        buildAcceptance = readBuildAcceptance({ rows });
       }
       if (exitReason === 'completed' && rows.some(row => row.type === 'review'
           && !['pass', 'needs-fix'].includes(row.verdict))) exitReason = 'review_failed';
@@ -3440,7 +3516,7 @@ async function runStages({
   }
   const timedOut = exitReason === 'timeout';
   return {
-    metrics, phases, selfReview, lastRun, stderr, timedOut, exitReason, cutoffStage, cutoffReason,
+    metrics, phases, selfReview, buildAcceptance, lastRun, stderr, timedOut, exitReason, cutoffStage, cutoffReason,
     effectiveModel, runnerEnv, emptyStageLog: logs.some(log => !log),
     infra: detectInfraError(metrics, { ...lastRun, timedOut }),
   };
@@ -3636,7 +3712,7 @@ async function runEntry({ opts, entry, work, dir, tasksDir, scheduleLength, veri
 
     process.stdout.write(`[${sequenceIndex}/${scheduleLength}] ${task.name} [${task.role}] · ${arm} · run ${n}: `);
     const {
-      metrics: rawMetrics, phases, selfReview, lastRun, stderr, timedOut, exitReason, cutoffStage, cutoffReason,
+      metrics: rawMetrics, phases, selfReview, buildAcceptance, lastRun, stderr, timedOut, exitReason, cutoffStage, cutoffReason,
       effectiveModel, infra, emptyStageLog, runnerEnv,
     } = await runStages({
       opts,
@@ -3668,6 +3744,7 @@ async function runEntry({ opts, entry, work, dir, tasksDir, scheduleLength, veri
       eventsPath: join(dir, 'events.jsonl'),
       workDir: work,
       stagedSpecPath: specPath,
+      allowedScratchDirs: collectAllowedScratchDirs(stateDir),
       forbiddenPaths,
       variables: { HOME: homedir(), TMPDIR: tmpdir(), PWD: work, ...runnerEnv },
     });
@@ -3731,6 +3808,12 @@ async function runEntry({ opts, entry, work, dir, tasksDir, scheduleLength, veri
         silentRules: stagedRuleOverrides.silentRules,
         noReview: effectiveNoReview,
         selfReview: selfReviewResult(ruleInventory.review, selfReview),
+        ...(task.role === 'build' ? {
+          buildAccepted: buildAcceptance?.accepted ?? null,
+          reviewResolution: buildAcceptance?.reviewResolution ?? null,
+          openFindings: buildAcceptance?.openFindings ?? null,
+          ...(buildAcceptance?.hold ? { buildFinishHold: buildAcceptance.hold } : {}),
+        } : {}),
         ...(stagedUpfront ? {
           upfrontGuidanceStaged: true,
           upfrontMatchesRules: stagedUpfront.matchesRules,

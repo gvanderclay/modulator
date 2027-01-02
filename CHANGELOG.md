@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Model profiles add short reminders for one exact model, role, harness and provider setup, after the ordinary rules. They are off by default. Set `model_profiles` in your config to `{"file": "<exported profile file outside the checkout>", "context": "<provider/revision/reasoning>"}`. A profile cannot refuse a call or a finish, change a tool call or start a review, and new sessions ignore it after its expiry date (`research/trials/model-profiles.md`).
 
 ### Changed
+- HY4.1 Flash no longer has its own tuning and uses the general Hy settings. Its reviews keep the build's reasoning level (at least `low`) instead of always using `low`, and the Fireworks name `hy4p1-flash` is not treated as HY4.1 Flash.
 - Witness searches in Pi, the headless harness and the standalone command now have up to 30 minutes each. Shorter overall deadlines still apply.
 
 - Modulator needs no environment variable: settings come from command line and plugin options, your config (`modulator config set`) and `.modulator/config.json`. `MODULATOR_ROLE`, `MODULATOR_MODE`, `MODULATOR_STATE_DIR` and `MODULATOR_USER_CONFIG` are optional, for one session or a sandbox. `modulator init` prints `modulator config set` commands for the models.
@@ -117,9 +118,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rule is retired for "no practical benefit" only when enough tasks were compared. Ten tied tasks used to be enough. With the default margin, tied results now need 73 tasks.
 
 ### Fixed
+- A test command that failed once no longer holds the finish after it passes as one step of a longer `&&` command.
+- Pi no longer asks you to export a class or function that was already internal before the change, unless the specification asks for the export.
+- Pi reports unaudited changes to pre-review assertions when a repair finishes without a follow-up review.
+- Pi now recognizes unittest failures from `runtests.py` during repair, so editing the affected module no longer prompts you to reproduce the same failure.
+- Pi follows imports through JavaScript and TypeScript fixtures to find affected tests without asking you to run the fixture helpers themselves.
+- Pi summaries now count post-edit verification refusals and their guidance bytes even when other rules also intervene.
+- Certification now counts existing Go tests run by a passing command such as `go vet ./... && go test ./...`.
+- Pi event summaries now count the intervention and guidance bytes when build completion pauses for a specification reread.
+- Pi event metrics now count each delivered reminder once, including its UTF-8 bytes, even when it covers several tool calls.
+- Pi now recognizes failed tests during repair even when an output filter such as `tail` exits successfully. Editing the affected package no longer triggers a reminder to reproduce the same failure.
 - The headless harness now records zero injected bytes when it withholds the builder's report from an independent repair review.
 - Pi now excludes withheld build reports from injected byte counts for independent repair reviews. Custom instructions still count when the reviewer receives them.
 - Pi now identifies the first accepted requirements matrix in isolated reviews and coverage warnings without assuming it preceded code edits.
+- Pi checks public interfaces and type aliases against the package's type declarations. It no longer flags them as missing from the JavaScript entry point when the declarations export them.
 - Pi no longer reports that unit tests passed after `mix compile` alone.
 - Certification no longer accepts `node --check` or `node -c` as proof that a named test ran.
 - The headless harness now reports rejected findings and their evidence when the builder fixes other findings and the follow-up review passes.

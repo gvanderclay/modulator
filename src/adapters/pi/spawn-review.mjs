@@ -6,13 +6,24 @@ import { spawn } from 'node:child_process';
 import { limitTo } from './deadline.mjs';
 import { createUsageCounter, openModelRuntime, resolveSessionModel, runInProcessSession } from './in-process-session.mjs';
 import { startSubsessionWatchdog } from './subsession-watchdog.mjs';
-import { clipFindingText, clipText, effectiveReviewVerdict, findingDetails } from './isolated-review.mjs';
+import {
+  clipFindingText,
+  clipText,
+  effectiveReviewVerdict,
+  findingDetails,
+  hasOnlyVacuousEffectiveBlockers,
+  isVacuousBlockingFinding,
+} from './isolated-review.mjs';
+
+export { hasOnlyVacuousEffectiveBlockers, isVacuousBlockingFinding };
 import { isPathOutsideCheckout } from './observations.mjs';
 import { spawnPi, stopPi } from './pi-process.mjs';
 import {
+  CLAIM_SCOPE_COUNTEREXAMPLE_GUIDE,
   FOLLOW_UP_AUDIT_GUIDE,
   formatFollowUpReviewGuidance,
   INITIAL_REVIEW_BOUNDARY_GUIDE,
+  INTERACTION_REVIEW_GUIDE,
   LEGACY_FOLLOW_UP_AUDIT_GUIDE,
   REVIEW_AUDIT_GUIDE,
   SIBLING_ASSUMPTION_REVIEW_GUIDE,
@@ -494,12 +505,25 @@ async function reviewOnce(params) {
       model: reviewerId,
       disabledRules: params.disabledRules ?? [],
     });
+    const interactionGate = isGuardEnabled('requirement-interaction-gate', {
+      model: reviewerId,
+      disabledRules: params.disabledRules ?? [],
+    });
+    const claimScopeCounterexample = isGuardEnabled('claim-scope-counterexample-review', {
+      model: reviewerId,
+      disabledRules: params.disabledRules ?? [],
+    });
     const guidance = hasPriorFindings
-      ? formatFollowUpReviewGuidance({ ...params, independent: independentFollowUp })
+      ? formatFollowUpReviewGuidance({
+          ...params,
+          independent: independentFollowUp,
+          claimScopeCounterexample,
+        })
       : '';
     // A repair report can repeat earlier conclusions even when the findings are hidden.
     // Custom review rules can also embed a bounded copy of {review_brief} in their prompt.
-    const hideReport = independentFollowUp && (params.hasRepairs || hasPriorFindings);
+    const hideReport = (independentFollowUp && (params.hasRepairs || hasPriorFindings)) ||
+      (claimScopeCounterexample && Boolean(task));
     const renderedBrief = hideReport && reviewBrief && request &&
       interpolateFacts('{review_brief}', { review_brief: reviewBrief }).text;
     const retainedRequest = renderedBrief ? request.replaceAll(renderedBrief, '') : request;
@@ -512,7 +536,9 @@ async function reviewOnce(params) {
       (!guidance || independentFollowUp) && task &&
         'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
       guidance && !independentFollowUp ? LEGACY_FOLLOW_UP_AUDIT_GUIDE : REVIEW_AUDIT_GUIDE,
+      (!guidance || independentFollowUp) && claimScopeCounterexample && CLAIM_SCOPE_COUNTEREXAMPLE_GUIDE,
       (!guidance || independentFollowUp) && siblingSweep && SIBLING_ASSUMPTION_REVIEW_GUIDE,
+      (!guidance || independentFollowUp) && interactionGate && INTERACTION_REVIEW_GUIDE,
       params.shell && [
         isFollowUp
           ? independentFollowUp
@@ -582,10 +608,22 @@ async function reviewOnce(params) {
   if (signal?.aborted) return usage ? { ...cancelled, usage } : cancelled;
   // A JSON reply may still be awaiting reassessment when the next request fails.
   if (error && !usedTool) verdict = null;
+  // A `needs-fix` review whose effective blocking findings are ALL vacuous/placeholder (including
+  // a `0`-finding `needs-fix` with `"placeholder"` or empty summary, even after the one-shot
+  // `findingDetailRequest` retry) is an incomplete review, not a pass or a valid repair demand.
+  const allBlockingVacuous = hasOnlyVacuousEffectiveBlockers(verdict);
+  if (allBlockingVacuous) {
+    verdict = null;
+  }
+
   const stalled = typeof error === 'string' && error.startsWith('stalled_no_activity:');
   const result = verdict ? { ...verdict, injected_bytes: injectedBytes } : {
     verdict: stalled ? 'timeout' : 'failed', findings: [],
-    error: error ? `Pi review ${stalled ? 'stalled' : 'failed'}: ${error}` : 'Missing valid final review verdict',
+    error: allBlockingVacuous
+      ? 'Incomplete review verdict: blocking finding lacked a defect description'
+      : error
+        ? `Pi review ${stalled ? 'stalled' : 'failed'}: ${error}`
+        : 'Missing valid final review verdict',
     ...(failedMessage && { failedMessage }),
   };
   return usage ? { ...result, usage } : result;

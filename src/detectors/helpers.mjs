@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { canonicalJson, globMatch } from '../contracts/patterns.mjs';
 import {
-  isCurrentDirectoryTool, npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, testCaseName, testCheckKey,
+  chainIncludesCheck, isCurrentDirectoryTool, npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, testCaseName, testCheckKey,
 } from '../shell-command.mjs';
 
 export const LOOKUP_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
@@ -753,7 +753,13 @@ function setNewest(map, key, value, limit) {
  * Above a limit, the least recently run check or case is dropped. It then looks as if it never
  * passed, so a regression can be missed but not invented.
  */
+function isMaskedTestCommand(command) {
+  const parsed = parseShellCommand(command);
+  return !parsed?.segments?.length || parsed.segments.some((s) => s.masked);
+}
+
 export function recordTestRun(checks, run) {
+  if (!run || run.passed === null) return;
   const key = testCheckKey(run.command);
   // Detectors can hold a shallow copy of `checks`, so never change its entries in place.
   const previous = checks.get(key);
@@ -780,14 +786,23 @@ export function recordTestRun(checks, run) {
   // Individual tests can trade failures without the command ever passing.
   const failing = passedBefore && !passed && (noneStillPass || [...cases.values()].some(({ count }) => count > 0));
   const passedRevision = passed ? run.revision_sha256 : previous?.passedRevision;
-  setNewest(checks, key, { command: run.command, cases, failing, passedRevision }, MAX_TEST_CHECKS);
+  const recordedCommand =
+    !passed &&
+    previous?.command &&
+    !isMaskedTestCommand(previous.command) &&
+    isMaskedTestCommand(run.command)
+      ? previous.command
+      : run.command;
+  setNewest(checks, key, { command: recordedCommand, cases, failing, passedRevision }, MAX_TEST_CHECKS);
 
   if (!passed) return;
   // A narrow run often fails, and then the whole suite passes. That settles the narrow check
-  // too if the suite names every test that the narrow check is known to contain.
+  // too if the suite names every test that the narrow check is known to contain. The same
+  // check can also pass as one step of a longer command.
   for (const [other, entry] of checks) {
-    const names = entry.failing ? [...entry.cases.keys()].filter((name) => name !== null) : [];
-    if (names.length && names.every((name) => passedNames.has(name))) {
+    if (!entry.failing) continue;
+    const names = [...entry.cases.keys()].filter((name) => name !== null);
+    if ((names.length && names.every((name) => passedNames.has(name))) || chainIncludesCheck(run.command, entry.command)) {
       checks.set(other, { ...entry, failing: false, coveredBySuite: true });
     }
   }

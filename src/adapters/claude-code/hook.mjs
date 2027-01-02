@@ -20,13 +20,13 @@ import {
 import { redactText } from '../../packs/record-store.mjs';
 import { parseWorkflowCommand } from '../../workflow/commands.mjs';
 import { reviewTestScopeRefusal } from '../../review-test-scope.mjs';
-import { RE_SOURCE_FILE } from '../../detectors/helpers.mjs';
+import { capturePreEditContent, createUniversalBuildGuards } from '../../runtime/build-guards.mjs';
 import { activityLine, describeActivity, describeSkippedChecks, ruleDescriptions } from '../activity-line.mjs';
 import { frameworkFacts } from '../framework-context.mjs';
 import { stackFileFacts } from '../stack-signals.mjs';
 import { formatReviewFindingsForBuilder, withoutFindingDetails } from '../pi/isolated-review.mjs';
 import {
-  captureObservationsForEvent, checkoutRoot, isGitDiffCommand, isPathOutsideCheckout, resolveInsideCheckout, sha256Prefixed,
+  captureObservationsForEvent, checkoutRoot, isGitDiffCommand, isPathOutsideCheckout, resolveInsideCheckout, runGit, sha256Prefixed,
 } from '../pi/observations.mjs';
 import { captureBuildBaseline, captureReviewScope, markHead } from '../pi/session-commits.mjs';
 import { createAdapterRecordStore } from '../records.mjs';
@@ -43,7 +43,7 @@ import {
 } from './adapter.mjs';
 import {
   HOOK_EVENTS, normalizeClaudeToolName, normalizeSessionId, readClaudeCall, readClaudeModel, readClaudeResult,
-  readTranscriptPrompts,
+  readTranscriptPrompts, transientToolText,
 } from './observations.mjs';
 import {
   buildReviewTask, isInsideReview, readSpec, reviewerForModel, runClaudeCodeReview,
@@ -275,6 +275,7 @@ function newState(sessionId, cfg, root) {
     spent: { ms: 0, usd: 0 },
     told: [], // Notices that the user has seen.
     build: cfg.build ?? null, // Set by the build command: `{ spec }`, the path that the user named, or null.
+    guards: null, // Serialized universal build-guards runtime state.
   };
 }
 
@@ -358,6 +359,14 @@ function openSession(st, { cfg, active, payload, build, store }) {
   }, startingBuild ? null : st.stack);
   const diffReads = new Map(st.diff_reads);
   const maxElapsedMs = budgets.parent_task_limits?.max_elapsed_ms ?? null;
+  const guards = createUniversalBuildGuards({
+    cwd: st.root,
+    capabilities: adapter.getCapabilities().capabilities,
+    model: st.model,
+    disabledRules: active.disabledRules,
+    specPath: st.build?.spec ?? null,
+    initialState: !startingBuild && st.role === 'build' && mode === 'active' ? st.guards : null,
+  });
 
   let runningReview = null;
   for (const { event, outcomes = [], subagent: wasSubagent } of st.entries) {
@@ -446,7 +455,7 @@ function openSession(st, { cfg, active, payload, build, store }) {
   }
 
   return {
-    st, engine, stack, diffReads, mode, budgets, submit, observe, ensureStarted, markBuildStart,
+    st, engine, stack, diffReads, mode, budgets, guards, submit, observe, ensureStarted, markBuildStart,
     get runningReview() { return runningReview; },
     settleReview(outcome) {
       st.review = null;
@@ -462,6 +471,7 @@ function openSession(st, { cfg, active, payload, build, store }) {
     save() {
       st.stack = saveStack(stack);
       st.diff_reads = [...diffReads];
+      if (st.role === 'build' && mode === 'active') st.guards = guards.toJSON();
       return st;
     },
   };
@@ -485,7 +495,8 @@ function isFirst(st, key) {
  * the rules repeat the other reminders at their next trigger. The hook does not get the messages that
  * remain, and the transcript can lag behind them, so every earlier reminder counts as lost.
  */
-function onCompacted({ st, engine }) {
+function onCompacted({ st, engine, guards }) {
+  guards?.onCompaction();
   st.compacted_reminders = [...new Set(engine.getRecords()
     .filter(({ opportunity, delivery }) => opportunity.action_type === 'tell' && opportunity.event_type !== 'start' &&
       ['proposed', 'delivered'].includes(delivery.status))
@@ -493,7 +504,7 @@ function onCompacted({ st, engine }) {
   return { contexts: [st.start_text] };
 }
 
-function onSessionStart(session, payload, { cfg, active, host, env }) {
+function onSessionStart(session, payload, { cfg, active, host }) {
   const { st } = session;
   // A resumed conversation still has the start text and the reminders.
   if (st.started) return payload.source === 'compact' ? onCompacted(session) : { contexts: [] };
@@ -501,9 +512,7 @@ function onSessionStart(session, payload, { cfg, active, host, env }) {
     try { active.recordStore.write({ ...record, mode: session.mode, role: st.role }); } catch { /* The rules still apply. */ }
   }
   const contexts = session.ensureStarted();
-  const command = host.workflowCommand?.(env);
-  const activity = ['resume', 'fork'].includes(payload.source) ? null
-    : activityLine(command ? `on. Start with ${command('spec')} <goal>` : 'on');
+  const activity = st.role === 'chat' || ['resume', 'fork'].includes(payload.source) ? null : activityLine('on');
   const { unsupportedRules, warnings } = active.resolution;
   const own = new Set([...active.warnings, ...cfg.witness.warnings]);
   const notices = [...warnings, ...[...own].map((warning) => `${warning}.`)].map((warning) => `modulator: ${warning}`);
@@ -517,8 +526,9 @@ function onSessionStart(session, payload, { cfg, active, host, env }) {
  * The build command turns the finish checks on for the rest of the session. What the session did before
  * the command is not part of the build, so the checks start from the files as they are now.
  */
-function startBuild({ st, observe, stack, markBuildStart }, build) {
+function startBuild({ st, observe, stack, markBuildStart, guards }, build) {
   st.build = build;
+  guards?.setSpecPath(build?.spec ?? null);
   if (st.role === 'build') return;
   st.role = 'build';
   st.phase = 'build-1';
@@ -532,7 +542,10 @@ function onUserPromptSubmit(session, payload, context) {
   st.reviewCommand = parseWorkflowCommand(payload.prompt)?.command === 'review';
   if (build) startBuild(session, build);
   const activity = build && activityLine('checks are on. A finish is held until they pass');
-  const contexts = session.ensureStarted().filter((text) => !earlierStart.includes(text));
+  // The first workflow command may be the first active hook in a chat session.
+  if (!st.started) context.pruneOnStart = true;
+  const { contexts: start, notice } = onSessionStart(session, payload, context);
+  const contexts = start.filter((text) => !earlierStart.includes(text));
   const workflowContext = active.mode === 'active' ? host.workflowPromptContext?.(payload.prompt) : null;
   if (workflowContext) contexts.unshift(workflowContext);
   st.turn += 1;
@@ -542,13 +555,46 @@ function onUserPromptSubmit(session, payload, context) {
   if (hasExtraChecks(cfg) && typeof payload.prompt === 'string' && payload.prompt.trim()) {
     st.prompts = [...st.prompts, payload.prompt.slice(0, MAX_PROMPT_CHARS)].slice(-MAX_PROMPTS);
   }
-  return { contexts, activity };
+  return { contexts, activity, notice };
 }
 
 /** The folder of a shell command. Claude Code keeps a `cd` into a subfolder for the next command. */
 function shellFolder(st, payload, active) {
   const cwd = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? payload.cwd : st.root;
   return isPathOutsideCheckout(cwd, active.repoRoot) ? null : cwd;
+}
+
+// Adjacent hook processes share a digest, never the original file. An edit can
+// describe a dirty file that Git does not know, so try reversing its hunks first.
+function previousEditText(st, call, payload, digest) {
+  if (!digest || !call.path) return null;
+  const matches = text => typeof text === 'string' && sha256Prefixed(text) === digest;
+  const original = payload.tool_response?.originalFile;
+  if (matches(original)) return original;
+  const input = payload.tool_input;
+  const edits = Array.isArray(input?.edits) ? input.edits : [input];
+  if (call.tool === 'edit' && edits.length <= 100) {
+    let text = capturePreEditContent({ cwd: st.root, path: call.path, tool: call.tool, role: st.role });
+    for (const edit of edits.toReversed()) {
+      const next = edit?.new_string;
+      const old = edit?.old_string;
+      if (text == null || typeof next !== 'string' || !next || typeof old !== 'string' ||
+          text.length + old.length > 1024 * 1024) break;
+      const at = text.indexOf(next);
+      if (at < 0) break;
+      text = text.slice(0, at) + old + text.slice(at + next.length);
+    }
+    if (matches(text)) return text;
+  }
+  // Some hosts report only the path. Use the index only for an exact match.
+  const file = resolveInsideCheckout(st.root, call.path);
+  if (file.ok) {
+    try {
+      const indexed = runGit(st.root, ['cat-file', 'blob', `:./${file.relPath}`]);
+      if (matches(indexed)) return indexed;
+    } catch { /* No indexed version. */ }
+  }
+  return null;
 }
 
 function onPreToolUse(session, payload, { active }) {
@@ -581,9 +627,19 @@ function onPreToolUse(session, payload, { active }) {
     observations: session.observe({ eventType: 'tool_call', cwd: cwd ?? st.root, tool: call.tool, path: call.path, command }),
   });
   if (!ctx.block) {
+    const prevEditContent = capturePreEditContent({
+      cwd: st.root,
+      path: call.path,
+      tool: call.tool,
+      role: st.role,
+      mode: active.mode,
+      model: st.model,
+      disabledRules: active.disabledRules,
+    });
     st.calls[call.callId] = {
       cwd, turn: st.turn, position,
       digests: toJson(session.stack.session.beforeCall(cwd, call.tool, command)),
+      ...(prevEditContent != null ? { beforeDigest: sha256Prefixed(prevEditContent) } : {}),
     };
   }
   return { contexts: [...contexts, ...ctx.contexts], block: ctx.block, activity };
@@ -628,7 +684,7 @@ function onToolResult(session, payload, { active, host, env }) {
   });
   // Rules read only the parse result of a written file. Its text must not reach the saved session.
   if (!result.isError) for (const excerpt of observations.file_excerpts ?? []) excerpt.content = '';
-  const { ctx, activity } = session.submit('tool_result', {
+  const { decision, ctx, activity } = session.submit('tool_result', {
     turn: started?.turn ?? st.turn,
     call_id: call.callId,
     tool: call.tool,
@@ -647,12 +703,31 @@ function onToolResult(session, payload, { active, host, env }) {
     ...(result.timedOut ? { timed_out: true } : {}),
     observations,
   });
-  const workflow = host.workflowCommand?.(env);
-  const unchecked = workflow && st.role === 'chat' && inProject && !result.isError && ['edit', 'write'].includes(call.tool) &&
-    RE_SOURCE_FILE.test(call.path) && isFirst(st, 'checks-off');
+  session.guards.setModel(st.model);
+  const { notes: guardNotes } = session.guards.onToolResult({
+    role: st.role,
+    mode: session.mode,
+    turn: started?.turn ?? st.turn,
+    seq: st.seq,
+    tool: call.tool,
+    path: call.path,
+    command,
+    input: payload.tool_input,
+    rawText: st.role === 'build' && session.mode === 'active' && !result.isError &&
+      ['read', 'grep', 'find'].includes(call.tool)
+      ? redactText(transientToolText(payload.tool_response)).text : result.text ?? '',
+    isError: result.isError,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+    cancelled: result.cancelled,
+    prevEditContent: !result.isError && session.mode === 'active' && st.role === 'build'
+      ? previousEditText(st, call, payload, started?.beforeDigest) : null,
+    observations,
+    packActions: decision.actions,
+  });
   return {
-    contexts: [...contexts, ...ctx.contexts],
-    activity: [activity, unchecked && activityLine(`checks are off. Use ${workflow('build')} to turn them on`)].filter(Boolean).join('\n'),
+    contexts: [...contexts, ...ctx.contexts, ...guardNotes],
+    activity,
   };
 }
 
@@ -836,6 +911,12 @@ function attemptFinish(session, context, notices) {
   }
 
   const { observations, problem, change, unread, baseline } = observeFinish(session, context);
+  session.guards.setModel(st.model);
+  const guardHold = session.guards.peekFinishHold({
+    role: st.role, mode, turn: st.turn, git: observations.git,
+    baseRef: st.head_mark?.head || st.start_head || 'HEAD',
+  });
+  if (guardHold) observations.facts = { ...observations.facts, reviews_disabled: true };
   const { event, decision, ctx, activity } = session.submit('finish', {
     finish_status: 'attempt', finish_kind: finishKind(st), observations,
   });
@@ -844,6 +925,15 @@ function attemptFinish(session, context, notices) {
   if (ctx.finishRefusal) {
     st.blocks += 1;
     return { finishRefusal: ctx.finishRefusal, notice: notices.filter(Boolean).join('\n') || null, activity };
+  }
+  if (guardHold) {
+    guardHold.deliver();
+    st.blocks += 1;
+    return {
+      finishRefusal: { reason: guardHold.reason },
+      notice: notices.filter(Boolean).join('\n') || null,
+      activity: activityLine(`finish held: ${guardHold.ruleIds.join(', ')}`),
+    };
   }
   if (problem && !unread) {
     notices.push(noticeOnce(st, 'commits', `some commits of this session are not part of the review: ${problem}.`));
@@ -1060,12 +1150,6 @@ function mergeAnswers(answers) {
   };
 }
 
-/** Read the build command from a prompt: `{ spec }` with the path that the user named, or null for another prompt. */
-function readBuildCommand({ hook_event_name: name, prompt }) {
-  const command = name === 'UserPromptSubmit' ? parseWorkflowCommand(prompt) : null;
-  return command?.command === 'build' ? { spec: command.specPath } : null;
-}
-
 /** Add the line about what Modulator did. `host.activity` names the field that the host shows to the user only. */
 function withActivity(output, activity, host, notices) {
   if (!activity || !host.activity || notices !== 'on') return output;
@@ -1096,11 +1180,27 @@ export async function handleHook(payload, env = process.env, host = CLAUDE_CODE_
     const settings = resolveSessionConfig({ adapterId: host.id, cwd: repoRoot, env });
     const cfg = resolveHookConfig(env, host, settings.sources.role === 'default' && defaultRole ? defaultRole : settings.role);
     const sessionId = normalizeSessionId(payload.session_id);
-    const build = readBuildCommand(payload);
-    const running = build ?? readSessionState({ stateDir: cfg.stateDir, host, sessionId })?.build;
+    const workflowCommand = eventName === 'UserPromptSubmit' ? parseWorkflowCommand(payload.prompt) : null;
+    const build = workflowCommand?.command === 'build' ? { spec: workflowCommand.specPath } : null;
+    const savedState = readSessionState({ stateDir: cfg.stateDir, host, sessionId });
+    const running = build ?? savedState?.build;
     if (running) {
       cfg.role = 'build';
       cfg.build = running; // A session that starts again in another project is still a build.
+    }
+    const isReview = workflowCommand?.command === 'review' ||
+      (Boolean(savedState?.reviewCommand) && (eventName !== 'UserPromptSubmit' || workflowCommand?.command === 'review'));
+    // Dormant during ordinary chat: zero hooks, rules, state files, records, or notices until explicitly invoked.
+    if (cfg.role === 'chat' && !isReview) {
+      if (eventName === 'UserPromptSubmit' && savedState?.reviewCommand) {
+        const store = createSessionStore({ stateDir: cfg.stateDir, repoRoot, host });
+        store.update(sessionId, (saved) => ({ state: saved ? { ...saved, reviewCommand: false } : saved, value: null }));
+      }
+      if (workflowCommand && host.workflowPromptContext && settings.mode === 'active') {
+        const promptContext = host.workflowPromptContext(payload.prompt);
+        if (promptContext) return toHookOutput(eventName, { contexts: [promptContext] });
+      }
+      return {};
     }
     const active = activate(cfg, root, env, { host, payload, events, repoRoot, settings });
     if (active.mode === 'off') return {};
@@ -1132,7 +1232,7 @@ export async function handleHook(payload, env = process.env, host = CLAUDE_CODE_
         const answer = HANDLERS[event.hook_event_name](session, event, context);
         return event.problem ? { ...answer, notice: noticeOnce(session.st, 'event-problem', event.problem) } : answer;
       })));
-    if (eventName === 'SessionStart') {
+    if (eventName === 'SessionStart' || context.pruneOnStart) {
       store.prune();
       pruneWitnessDirs(cfg.stateDir);
     }

@@ -147,7 +147,7 @@ modulator distill trial --rule "$WORK/pack.json" --rule-id "$RULE_ID" \
   --records-out "$WORK/records.jsonl" --events-out "$WORK/normalized-events.jsonl"
 ```
 
-After running checkpoint screening (`screen.json`) and paired task runs (`paired.json`) per the [rule measurement workflow](../skills/modulator-rule/SKILL.md#5-measure-before-activation), compute the lifecycle verdict (`keep`, `revise`, `drop`, or `not_enough_runs`):
+After running checkpoint screening (`screen.json`) and paired task runs (`paired.json`) per the [rule measurement workflow](../pi-skills/modulator-rule/SKILL.md#5-measure-before-activation), compute the lifecycle verdict (`keep`, `revise`, `drop`, or `not_enough_runs`):
 
 ```sh
 modulator distill decide --silent "$WORK/silent.json" \
@@ -336,7 +336,7 @@ Any choice of stacks replaces detection: a `stacks` list in the config (even an 
 
 ### Built-in guards
 
-Beside the rules in packs, Modulator has built-in guards, for example one that names the clients of an edited HTTP route. They depend on the type of the edited file and not on stack packs, so they also work with `"stacks": []`. Reading and import guards cover many languages. Most contract guards read only JavaScript and TypeScript. Pi, Hermes and `modulator-harness` run most of them.
+Beside the rules in packs, Modulator has built-in guards, for example one that names the clients of an edited HTTP route or holds a finish when affected tests did not run. They depend on the type of the edited file and not on stack packs, so they also work with `"stacks": []`. Reading and import guards cover many languages. Most contract guards read only JavaScript and TypeScript. Every harness runs the built-in guards supported by its capabilities (tell guards everywhere, finish-hold guards on hosts with `refuse_finish`); Pi, Hermes, and `modulator-harness` also include Pi-specific review and input guards.
 
 `modulator explain` lists each guard, its ID and whether it is on. Use the ID in `disabled_rules` to turn a guard off.
 
@@ -430,7 +430,7 @@ Choose models other than the build's, best of another family. Modulator warns if
 In the terminal UI, Pi shows one dim line in the chat each time Modulator does something:
 
 ```
-Modulator · on. Start with /skill:modulator-spec <goal>
+Modulator · checks are on. A finish is held until they pass
 Modulator · showed the current lines after a failed edit
 Modulator · finish held: typecheck has not passed since the last edit
 Modulator · checks passed, finish allowed
@@ -445,14 +445,9 @@ Modulator · checks passed, finish allowed
 
 The footer shows the role and the checks that would hold a finish now, for example `modulator: build · 1 check open`.
 
-### Notice in the default role
+### Dormant default role (`chat`)
 
-Pi starts in `chat`, where the build checks are off. If nobody chose that role, Modulator shows one notice when the agent first changes a source file with `edit` or `write`. It names `/modulator build`, and `/modulator review-off` if a [self-review](../README.md#roles-and-model-billing) could run on the current model. Only you see the notice; the model does not.
-
-- Each session gets the notice at most once, also after a reload or resume.
-- There is no notice for documentation, data files, files that Git ignores, or files outside the Git repository. A file that the agent changes with a shell command does not cause it either.
-- To stay in `chat` without the notice, choose it: `--modulator-role chat`, `MODULATOR_ROLE=chat`, or `/modulator chat`. In `silent` and `off` mode there is no notice.
-- With `pi -p`, the notice goes to stderr and names the startup options instead. With `--mode json` there is none.
+Pi starts in `chat`, where Modulator stays completely dormant: zero rules run, zero notices appear, zero records are written, and the status bar stays clear. Modulator activates only when you invoke `/skill:modulator-build`, `/skill:modulator-review`, `/modulator build`, `/modulator review`, or start Pi with `--modulator-role build` / `MODULATOR_ROLE=build` / `role: build` in your user config.
 
 ### Start rules after a role switch
 

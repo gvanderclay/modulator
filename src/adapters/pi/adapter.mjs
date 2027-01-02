@@ -160,6 +160,7 @@ function transformOutput({ action, transformDef, cwd, scratchDir, event, retaine
       session_id: event.session_id,
       call_id: event.call_id,
       tool: event.tool,
+      ...(typeof event.command === 'string' ? { command: event.command } : {}),
       isError: originalIsError,
       exitCode: event.exit_code ?? null,
       callId: event.call_id,
@@ -1060,6 +1061,36 @@ export function createPiAdapter(options = {}) {
             model: event.model ?? sessionState.model,
             disabledRules: effectiveDisabled,
           });
+        const specOmissionActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('review-spec-omission-grounding', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const repairReproActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('repair-repro-before-edit', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const preserveWorkingControlActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('repair-preserve-working-control', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const requiredOptionalArbitrationActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('required-vs-optional-review-arbitration', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const displacedHookParityActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('displaced-hook-and-durable-roundtrip-parity', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
+        const lateRepairArbitrationActive = ['pi', 'harness'].includes(adapterCapabilities.adapter_id) &&
+          isGuardEnabled('late-repair-behavior-change-arbitration', {
+            model: event.model ?? sessionState.model,
+            disabledRules: effectiveDisabled,
+          });
         let reviewRes;
         try {
           reviewRes = await runIsolatedReview({
@@ -1077,6 +1108,7 @@ export function createPiAdapter(options = {}) {
             reviewBrief,
             hasRepairs: ctx.hasRepairs,
             priorFindings: ctx.priorReviewFindings ?? [],
+            uncitedChangedFiles: ctx.uncitedChangedFiles ?? [],
             remainingGaps: Array.isArray(decision?.remaining_gaps) ? decision.remaining_gaps : [],
             baseSha: event.observations?.git?.review_base_sha ?? null,
             budgetLimits: budgets.parent_task_limits,
@@ -1109,6 +1141,15 @@ export function createPiAdapter(options = {}) {
           (Array.isArray(effectiveReviewResult?.findings) &&
             effectiveReviewResult.findings.some((f) => f.severity === 'blocking'));
 
+        const priorPassesInAdapter = sessionState.reviewPasses - (reviewRes.review_result ? 1 : 0);
+        const priorRoundsOffset = Math.max(0, (ctx.priorReviewRounds ?? 0) - priorPassesInAdapter);
+        const currentReviewRound = sessionState.reviewPasses + priorRoundsOffset;
+        const totalMaxReviewRounds = budgets.retries.max_review_passes_per_session + priorRoundsOffset;
+        const isFinalReviewRound =
+          budgets.retries.max_review_passes_per_session > 0 &&
+          sessionState.reviewPasses >= budgets.retries.max_review_passes_per_session;
+        let lateRepairArbitrationOutcome = null;
+
         ctx.reviewOutcome = {
           ...reviewRes,
           needsRepair:
@@ -1120,7 +1161,27 @@ export function createPiAdapter(options = {}) {
             omitSuggestedCorrection: faganActive,
             counterDerivation: counterDerivationActive,
             siblingAssumptionSweep: siblingSweepActive,
+            baseSha: event.observations?.git?.review_base_sha ?? null,
+            reproduceBeforeEdit: repairReproActive,
+            preserveWorkingControl: preserveWorkingControlActive,
+            specText: attachedSpec()?.markdown ?? null,
+            specOmissionGrounding: specOmissionActive,
+            acceptedRepairInvariants: ctx.acceptedRepairInvariants ?? [],
+            separateRequiredAndOptional: requiredOptionalArbitrationActive,
+            displacedHookAndDurableParity: displacedHookParityActive,
+            changedFiles: [
+              ...(event.observations?.git?.changed_files ?? []),
+              ...(event.observations?.git?.untracked_files ?? []),
+            ],
+            lateRepairArbitration: lateRepairArbitrationActive,
+            reviewRound: currentReviewRound,
+            maxReviewRounds: totalMaxReviewRounds,
+            isFinalReviewRound,
+            onLateRepairArbitration: (arb) => {
+              lateRepairArbitrationOutcome = arb;
+            },
           }),
+          lateRepairArbitration: lateRepairArbitrationOutcome,
         };
 
         if (reviewRes.delivered) {

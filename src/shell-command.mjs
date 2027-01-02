@@ -57,6 +57,10 @@ export function normalizeToolNames(text) {
  * redirections to files.
  */
 export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
+  return parseCommand(rawCommand, { cwd, forwardedArgs });
+}
+
+function parseCommand(rawCommand, { cwd, forwardedArgs, keepShellChanges }) {
   if (typeof rawCommand !== 'string') return null;
   const trimmed = rawCommand.trim();
   if (!trimmed || trimmed.length > 4096 || /[\r\n]/.test(trimmed)) return null;
@@ -91,10 +95,11 @@ export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
     const filters = piped.map(part => tokenizeShellSegment(part));
 
     const head = tokens.find((t) => !RE_ENV_ASSIGN.test(t));
-    // Activating a Python virtual environment only changes PATH.
+    // Activation changes PATH. Chain matching needs to see where that happens.
     if (['source', '.'].includes(tokens[0]) && tokens.length === 2 && !piped.length && !syntax.expands &&
-      /(?:^|\/)(?:bin|Scripts)\/activate$/.test(tokens[1])) continue;
-    if (['exit', 'exec', 'return', 'source', '.', 'eval', 'alias', 'trap'].includes(head)) return null;
+      /(?:^|\/)(?:bin|Scripts)\/activate$/.test(tokens[1])) {
+      if (!keepShellChanges) continue;
+    } else if (['exit', 'exec', 'return', 'source', '.', 'eval', 'alias', 'trap'].includes(head)) return null;
     // Compare absolute launcher paths with the directory of this segment.
     if (cwd && head === 'cd' && tokens.length === 2) cwd = resolve(cwd, tokens[1]);
     if (head === 'set') {
@@ -124,6 +129,16 @@ export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
  * substitution, a subshell, a comment or an unusual redirection. Returns null when it cannot be split.
  */
 export function splitShellCommand(command, onSubstitution) {
+  return split(command, onSubstitution, false);
+}
+
+// A heredoc may follow other commands on the same line as its opener.
+// Only callers that don't need contiguous source offsets can move the body.
+export function shellCommandTexts(command) {
+  return split(command, undefined, true)?.commands.map(({ text }) => text);
+}
+
+function split(command, onSubstitution, attachHeredocs) {
   const commands = [];
   const open = []; // Unclosed `"`, `(` and backticks.
   const substitutionDepths = [];
@@ -184,17 +199,25 @@ export function splitShellCommand(command, onSubstitution) {
       i = end < 0 ? command.length : end - 1;
     } else if (ch === '<' && next === '<') {
       const [operator, , delimiter] = /^<<(?:<|-?\s*(["']?)([\w.-]*)\1)/.exec(command.slice(i));
-      if (delimiter) heredocs.push(delimiter);
+      if (delimiter) heredocs.push({ delimiter, owner: commands.length });
       i += operator.length - 1;
     } else if (ch === '\n' && heredocs.length) {
       const lines = command.slice(i + 1).split('\n');
+      // In `python - <<PY && run`, finish `run` before reading Python's input.
+      const relocate = attachHeredocs && !open.length && heredocs[0].owner < commands.length;
+      if (relocate) add('\n', i);
+      let bodyStart = i;
       let length = 0;
       while (heredocs.length) {
         if (!lines.length) return null;
         const line = lines.shift();
         length += line.length + 1;
-        if (line.trim() === heredocs[0]) heredocs.shift();
+        if (line.trim() !== heredocs[0].delimiter) continue;
+        const { owner } = heredocs.shift();
+        if (relocate) commands[owner].text += command.slice(bodyStart, i + length);
+        bodyStart = i + length;
       }
+      if (relocate) start = bodyStart;
       i += length - 1; // Read the newline after the last delimiter next.
     } else if (open.length) {
       continue;
@@ -864,7 +887,251 @@ export function filtersKeepAll(filters, lineCount) {
  * redirections, output filters, `echo` markers or launchers of pytest surround it.
  */
 export function testCheckKey(command) {
-  const checks = parseShellCommand(command)?.segments
+  const checks = testCheckSteps(command);
+  return checks?.length ? JSON.stringify(checks) : String(command).trim();
+}
+
+/**
+ * Parse a direct Gradle (`gradle`, `./gradlew`) or Maven (`mvn`, `./mvnw`) test invocation.
+ * Recognizes module-qualified Gradle tasks (`:spring-context:test`, `:a:b:integrationTest`, `:mod:check`)
+ * as well as root `test`/`check`/`verify`, while rejecting dry-run, help, version, and skipped-test flags.
+ */
+export function parseJvmTestInvocation(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  const index = tokens.findIndex((token) => !RE_ENV_ASSIGN.test(token));
+  if (index < 0) return null;
+  const rawTool = String(tokens[index] ?? '').replaceAll('\\', '/');
+  const base = posix.basename(rawTool).replace(/\.(?:bat|cmd|exe)$/i, '').toLowerCase();
+  const isGradle = base === 'gradle' || base === 'gradlew';
+  const isMaven = base === 'mvn' || base === 'mvnw';
+  if (!isGradle && !isMaven) return null;
+
+  const args = tokens.slice(index + 1);
+  if (args.some((a) => /^(?:--help|-h|-\?|--version|-v|-V)$/.test(a))) return null;
+
+  if (isGradle) {
+    if (args.some((a) => /^(?:--dry-run|-m)$/.test(a))) return null;
+    const excludedTasks = new Set();
+    const tasks = [];
+    const modules = new Set();
+    const selectors = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === '-x' || arg === '--exclude-task') {
+        if (args[i + 1]) excludedTasks.add(args[++i]);
+        continue;
+      }
+      if (arg.startsWith('--exclude-task=')) {
+        excludedTasks.add(arg.slice('--exclude-task='.length));
+        continue;
+      }
+      if (arg === '--tests') {
+        if (args[i + 1]) selectors.push(args[++i]);
+        continue;
+      }
+      if (arg.startsWith('--tests=')) {
+        selectors.push(arg.slice('--tests='.length));
+        continue;
+      }
+      if (arg === '-p' || arg === '--project-dir' || arg === '-b' || arg === '--build-file' || arg === '-c' || arg === '--settings-file' || arg === '-g' || arg === '--gradle-user-home' || arg === '--console' || arg === '--warning-mode') {
+        if (arg === '-p' || arg === '--project-dir') {
+          if (args[i + 1]) modules.add(posix.basename(args[i + 1].replaceAll('\\', '/')));
+        }
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith('-')) continue;
+      tasks.push(arg);
+    }
+    const testTasks = tasks.filter((task) => {
+      if (excludedTasks.has(task)) return false;
+      const leaf = task.includes(':') ? task.slice(task.lastIndexOf(':') + 1) : task;
+      if (excludedTasks.has(leaf)) return false;
+      if (leaf === 'check' && (excludedTasks.has('test') || excludedTasks.has(task.replace(/check$/, 'test')))) return false;
+      return /^(?:test|check|integrationTest|functionalTest|jvmTest|[a-z0-9]+Test)$/i.test(leaf);
+    });
+    if (testTasks.length === 0) return null;
+    for (const task of testTasks) {
+      if (task.includes(':')) {
+        for (const seg of task.split(':').slice(0, -1)) {
+          if (seg) modules.add(seg);
+        }
+      }
+    }
+    return { runner: 'gradle', tasks: testTasks, modules: [...modules], selectors };
+  }
+
+  // Maven (`mvn` / `mvnw`)
+  if (
+    args.some((a) =>
+      /^-D(?:skipTests(?:=(?!false\b).*)?|maven\.test\.skip(?:=true)?)$/i.test(a),
+    )
+  ) {
+    return null;
+  }
+  const goals = [];
+  const modules = new Set();
+  const selectors = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '-pl' || arg === '--projects' || arg === '-f' || arg === '--file' || arg === '-s' || arg === '--settings') {
+      if ((arg === '-pl' || arg === '--projects') && args[i + 1]) {
+        for (const m of args[i + 1].split(',')) {
+          const clean = m.replace(/^[:!+]/, '').trim();
+          if (clean) modules.add(posix.basename(clean));
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (/^-D(?:test|it\.test)=/.test(arg)) {
+      selectors.push(arg.slice(arg.indexOf('=') + 1));
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    goals.push(arg);
+  }
+  const testGoals = goals.filter((g) => /(?:^|:)(?:test|verify|integration-test)$/.test(g));
+  if (testGoals.length === 0) return null;
+  return { runner: 'maven', tasks: testGoals, modules: [...modules], selectors };
+}
+
+const GO_TEST_SAFE_BOOL_FLAGS = new Set([
+  '-v', '-race', '-short', '-failfast', '-cover', '-json', '-benchmem', '-fullpath',
+]);
+const GO_TEST_SAFE_VALUE_FLAGS = new Set([
+  '-count', '-timeout', '-p', '-parallel', '-cpu', '-tags', '-vet', '-coverprofile', '-covermode', '-outputdir',
+  '-run', '-skip',
+]);
+const GO_TEST_NON_EXEC_FLAGS = new Set(['-c', '-n', '-o', '-exec', '-h', '--help']);
+
+export function parseGoTestInvocation(tokens) {
+  const index = tokens.findIndex(token => !RE_ENV_ASSIGN.test(token));
+  if (index < 0 || tokens[index] !== 'go' || tokens[index + 1] !== 'test') return null;
+  const env = tokens.slice(0, index);
+  const args = tokens.slice(index + 2);
+  const pkgs = [];
+  let race = false;
+  let short = false;
+  let narrowed = false;
+  let tags = '';
+  let count = '1';
+  let packagesEnded = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--') return null;
+    if (!arg.startsWith('-')) {
+      // Go takes one contiguous package list. Later positional arguments go to the test binary.
+      if (packagesEnded || arg.endsWith('.go')) return null;
+      pkgs.push(arg === '.' ? '.' : arg.replace(/\/+$/, '') || '.');
+      continue;
+    }
+    if (pkgs.length) packagesEnded = true;
+    const eq = arg.indexOf('=');
+    const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+    const normFlag = flag.startsWith('--') ? `-${flag.slice(2)}` : flag;
+    if (GO_TEST_NON_EXEC_FLAGS.has(normFlag) || normFlag === '-list') return null;
+    if (GO_TEST_SAFE_BOOL_FLAGS.has(normFlag)) {
+      const value = eq < 0 ? 'true' : arg.slice(eq + 1);
+      if (!/^(?:true|false|t|f|1|0)$/i.test(value)) return null;
+      const enabled = /^(?:true|t|1)$/i.test(value);
+      if (normFlag === '-race') race = enabled;
+      if (normFlag === '-short') short = enabled;
+      continue;
+    }
+    if (GO_TEST_SAFE_VALUE_FLAGS.has(normFlag)) {
+      let val = '';
+      if (eq >= 0) {
+        val = arg.slice(eq + 1);
+      } else {
+        if (i + 1 >= args.length) return null;
+        val = args[++i];
+      }
+      if (normFlag === '-run' || normFlag === '-skip') narrowed = true;
+      if (normFlag === '-tags') tags = val;
+      if (normFlag === '-count') {
+        if (!/^[1-9]\d*$/.test(val)) return null;
+        count = val;
+      }
+      continue;
+    }
+    return null;
+  }
+
+  return {
+    env,
+    pkgs: pkgs.length > 0 ? pkgs : ['.'],
+    race,
+    short,
+    narrowed,
+    tags,
+    count,
+  };
+}
+
+function goPackageCovers(passPkg, wantedPkg) {
+  if (passPkg === wantedPkg) return true;
+  if (passPkg === './...') return wantedPkg === '.' || wantedPkg.startsWith('./');
+  if (passPkg.endsWith('/...')) {
+    const base = passPkg.slice(0, -4);
+    return wantedPkg === base || wantedPkg.startsWith(`${base}/`);
+  }
+  return false;
+}
+
+function goPackagePassCoversStep(passTokens, wantedTokens) {
+  const passGo = parseGoTestInvocation(passTokens);
+  const wantedGo = parseGoTestInvocation(wantedTokens);
+  if (!passGo || !wantedGo) return false;
+  if (JSON.stringify(passGo.env) !== JSON.stringify(wantedGo.env)) return false;
+  if (passGo.narrowed) return false;
+  if (passGo.short && !wantedGo.short) return false;
+  if (wantedGo.race && !passGo.race) return false;
+  if (wantedGo.tags !== passGo.tags) return false;
+  if (wantedGo.count !== passGo.count) return false;
+  return wantedGo.pkgs.every(w => passGo.pkgs.some(p => goPackageCovers(p, w)));
+}
+
+/**
+ * True when `chain` executes every step of `command` in order (joined by `&&` when multi-step),
+ * or covers a `go test` package check with an unfiltered passing `go test` package superset in
+ * the same directory and environment. A step that `command` lacks must not change the folder or
+ * the environment, because the check would then run something else.
+ */
+export function chainIncludesCheck(chain, command) {
+  const list = splitShellCommand(String(chain));
+  if (!list || list.nested || list.commands.length < 1) return false;
+  if (list.commands.slice(0, -1).some(({ operator }) => operator !== '&&') || list.commands.at(-1).operator) return false;
+  const steps = testCheckSteps(chain, { keepShellChanges: true });
+  const wantedSteps = testCheckSteps(command, { keepShellChanges: true });
+  if (!steps || !wantedSteps?.length) return false;
+  let found = 0;
+  for (const tokens of steps) {
+    const wantedTokens = wantedSteps[found];
+    if (
+      JSON.stringify(tokens) === JSON.stringify(wantedTokens) ||
+      goPackagePassCoversStep(tokens, wantedTokens)
+    ) {
+      found += 1;
+    } else if (changesShell(tokens)) {
+      return false;
+    }
+    if (found === wantedSteps.length) return true;
+  }
+  return false;
+}
+
+function changesShell(tokens) {
+  // Assignments persist on their own, but CI=1 go test only sets CI for that process.
+  const tool = tokens.find(token => !/^[A-Za-z_]\w*\+?=/.test(token));
+  // A wrapped builtin can also change directories or exit before the next step.
+  return !tool || ['cd', 'pushd', 'popd', 'export', 'unset', 'declare', 'typeset', 'readonly',
+    'source', '.', 'printf', 'command', 'builtin', '!'].includes(tool);
+}
+
+function testCheckSteps(command, { keepShellChanges = false } = {}) {
+  return parseCommand(command, { keepShellChanges })?.segments
     .map(({ tokens, filters, raw }) => {
       // Input piped to Mix belongs to the Mix run. Ignore output-only filters.
       for (const words of filters.toReversed()) {
@@ -874,7 +1141,8 @@ export function testCheckKey(command) {
       }
       return isOutputMarker(tokens, raw) ? null : tokens;
     })
-    .filter(tokens => tokens && !['set', 'echo', 'printf'].includes(tokens[0]))
+    .filter(tokens => tokens && (!['set', 'echo', 'printf'].includes(tokens[0]) ||
+      (keepShellChanges && tokens[0] === 'printf' && tokens[1]?.startsWith('-v'))))
     .map(tokens => {
       // A failed PowerShell script and its batch rerun share history.
       // Keep this equivalence out of the parser that grants pass evidence.
@@ -887,7 +1155,6 @@ export function testCheckKey(command) {
       const pytest = pytestInvocation(tokens.slice(index));
       return pytest ? [...tokens.slice(0, index), ...pytest.project, 'pytest', ...pytest.args] : tokens;
     });
-  return checks?.length ? JSON.stringify(checks) : String(command).trim();
 }
 
 const RE_TEST_FILE_EXT = /\.(?:[cm]?[jt]sx?|py|go|rs|exs?|rb|php|java|kt|cs|cpp|cc|c|lua|sh|ps1)$/i;
@@ -1035,6 +1302,8 @@ const RE_FAILED_SUMMARY = new RegExp([
   '^test result: FAILED', '^error: (?:test|\\d+ targets?) failed', // Cargo
   '^--- FAIL:', // Go
   '^(?:FAILURES|ERRORS)!$', // PHPUnit
+  '^BUILD FAILED\\b', '^\\d+ tests? completed,\\s*[1-9]\\d* failed\\b', '^> Task \\S*test\\S* FAILED$', // Gradle
+  '^\\[ERROR\\] BUILD FAILURE\\b', '\\bTests run: \\d+, Failures: (?:[1-9]\\d*|0, Errors: [1-9]\\d*)\\b', // Maven
   '\\berror TS\\d+:', // tsc
   '^(?:npm (?:ERR!|error)|ELIFECYCLE)\\s+Test failed',
   '\\b[Cc]overage\\b.*\\b(?:not met|not meet)\\b',
@@ -1052,7 +1321,18 @@ const RE_PASSED_SUMMARY = new RegExp([
   '^test result: ok\\.',
   '^ok\\s+\\S+\\s+(?:[\\d.]+s|\\(cached\\))',
   '^OK \\(\\d+ tests?, \\d+ assertions?\\)',
+  '^BUILD SUCCESSFUL in \\b',
+  '^\\[INFO\\] BUILD SUCCESS$',
 ].join('|'));
+
+// An empty resource-processing task is common even when the tests run.
+const RE_JVM_ZERO_TESTS = /^(?:> Task \S*test (?:NO-SOURCE|SKIPPED)$|(?:\[INFO\] )?Tests run: 0\b)/i;
+const RE_JVM_POSITIVE_TESTS = /\bTests run: [1-9]\d*\b|^> Task \S*test(?: UP-TO-DATE| FROM-CACHE)?$/i;
+
+export function reportsNoJvmTests(lines) {
+  return lines.some(line => RE_JVM_ZERO_TESTS.test(line.trim())) &&
+    !lines.some(line => RE_JVM_POSITIVE_TESTS.test(line.trim()));
+}
 
 const RE_UNITTEST_RAN = /^Ran [1-9]\d* tests? in [\d.]+s$/;
 const RE_UNITTEST_OK = /^OK(?: \([^)]*\))?$/;
@@ -1061,6 +1341,7 @@ const RE_UNITTEST_OK = /^OK(?: \([^)]*\))?$/;
 export function readTestSummary(lines) {
   const trimmed = lines.map((line) => line.trim()).filter((line) => line.length <= 512);
   if (trimmed.some((line) => RE_FAILED_SUMMARY.test(line))) return false;
+  if (reportsNoJvmTests(trimmed)) return null;
   if (trimmed.some((line) => RE_PASSED_SUMMARY.test(line))) return true;
   if (trimmed.some((line) => RE_UNITTEST_RAN.test(line)) && trimmed.some((line) => RE_UNITTEST_OK.test(line))) return true;
   return null;
